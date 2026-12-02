@@ -19,68 +19,78 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.edit
 import androidx.core.net.toUri
-import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import com.va.voiceassistant.data.AssistantSettings
 import com.va.voiceassistant.data.SettingsRepository
-import com.va.voiceassistant.update.AppUpdateChecker
-import com.va.voiceassistant.update.AppUpdateDownloader
-import com.va.voiceassistant.update.AppUpdateInfo
 import com.va.voiceassistant.diagnostics.DeviceDiagnostics
 import com.va.voiceassistant.diagnostics.DeviceDiagnosticsCollector
-import com.va.voiceassistant.diagnostics.M1DiagnosticsRepository
 import com.va.voiceassistant.diagnostics.DiagnosticsExporter
-import com.va.voiceassistant.service.ServiceStartPolicy
-import com.va.voiceassistant.service.ServiceStateRepository
-import com.va.voiceassistant.service.VoiceForegroundService
-import com.va.voiceassistant.reminder.ReminderScheduler
+import com.va.voiceassistant.diagnostics.M1DiagnosticsRepository
+import com.va.voiceassistant.kws.WakePhraseCompiler
+import com.va.voiceassistant.llm.OpenAiCompatibleLlmProvider
+import com.va.voiceassistant.music.AssistantUiVisibility
+import com.va.voiceassistant.music.MusicAppCatalog
+import com.va.voiceassistant.music.MusicAppOption
+import com.va.voiceassistant.music.MusicCabinFavoriteAccess
+import com.va.voiceassistant.navigation.NavigationAppCatalog
+import com.va.voiceassistant.navigation.NavigationAppOption
+import com.va.voiceassistant.orchestration.VoiceState
 import com.va.voiceassistant.reminder.AndroidAlarmActionExecutor
 import com.va.voiceassistant.reminder.ExactAlarmOnboardingPolicy
 import com.va.voiceassistant.reminder.ReminderAlarmState
 import com.va.voiceassistant.reminder.ReminderManager
 import com.va.voiceassistant.reminder.ReminderPreferences
 import com.va.voiceassistant.reminder.ReminderRecurrence
-import com.va.voiceassistant.reminder.ScheduledReminder
+import com.va.voiceassistant.reminder.ReminderScheduler
 import com.va.voiceassistant.reminder.ReminderStore
-import com.va.voiceassistant.music.MusicAppCatalog
+import com.va.voiceassistant.reminder.ScheduledReminder
 import com.va.voiceassistant.schedule.VoiceScheduleScheduler
 import com.va.voiceassistant.schedule.VoiceScheduleTimes
-import com.va.voiceassistant.navigation.NavigationAppCatalog
-import com.va.voiceassistant.navigation.NavigationAppOption
-import com.va.voiceassistant.music.MusicAppOption
-import com.va.voiceassistant.music.MusicCabinFavoriteAccess
-import com.va.voiceassistant.music.AssistantUiVisibility
-import com.va.voiceassistant.llm.OpenAiCompatibleLlmProvider
-import com.va.voiceassistant.kws.WakePhraseCompiler
 import com.va.voiceassistant.security.AndroidKeystoreSecretStore
+import com.va.voiceassistant.service.ServiceStartPolicy
+import com.va.voiceassistant.service.ServiceStateRepository
+import com.va.voiceassistant.service.VoiceForegroundService
 import com.va.voiceassistant.tts.AndroidTtsEngine
 import com.va.voiceassistant.tts.TtsEngineCatalog
 import com.va.voiceassistant.tts.TtsEngineOption
 import com.va.voiceassistant.tts.TtsVoiceOption
 import com.va.voiceassistant.ui.DeviceUiMode
 import com.va.voiceassistant.ui.diagnostics.DeviceDiagnosticsScreen
+import com.va.voiceassistant.ui.diagnostics.UiFeedbackMessage
 import com.va.voiceassistant.ui.theme.VoiceAssistantTheme
-import java.io.File
+import com.va.voiceassistant.update.AppUpdateChecker
+import com.va.voiceassistant.update.AppUpdateDownloader
+import com.va.voiceassistant.update.AppUpdateInfo
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity() {
     private lateinit var diagnosticsCollector: DeviceDiagnosticsCollector
     private lateinit var settingsRepository: SettingsRepository
     private lateinit var secretStore: AndroidKeystoreSecretStore
     private lateinit var reminderManager: ReminderManager
+
+    private val feedbackId = AtomicLong(0)
     private var diagnostics by mutableStateOf(emptyDiagnostics())
+    private var settingsSyncVersion by mutableStateOf(0L)
+    private var maskedLlmApiKey by mutableStateOf("未設定")
     private var errorMessage by mutableStateOf<String?>(null)
+    private var feedbackMessage by mutableStateOf<UiFeedbackMessage?>(null)
     private var startAfterPermissionGrant = false
     private var skipAutoStartOnNextStart = false
-    private var settingsMessage by mutableStateOf<String?>(null)
+    private var pendingOnboardingCheck = false
     private var testingConnection by mutableStateOf(false)
     private var pendingDiagnosticsExport: String? = null
     private var showExactAlarmOnboarding by mutableStateOf(false)
@@ -90,7 +100,6 @@ class MainActivity : ComponentActivity() {
     private var overlayPermissionGranted by mutableStateOf(false)
     private var scheduledReminders by mutableStateOf<List<ScheduledReminder>>(emptyList())
     private var reminderSoundName by mutableStateOf("系統預設鬧鐘")
-    private var reminderMessage by mutableStateOf<String?>(null)
     private var ttsEngines by mutableStateOf<List<TtsEngineOption>>(emptyList())
     private var ttsVoices by mutableStateOf<List<TtsVoiceOption>>(emptyList())
     private var ttsVoicesLoading by mutableStateOf(false)
@@ -107,6 +116,7 @@ class MainActivity : ComponentActivity() {
     private var updateCheckJob: Job? = null
     private var updateChecking by mutableStateOf(false)
     private var updateCheckMessage by mutableStateOf("尚未檢查")
+    private var refreshJob: Job? = null
 
     private val diagnosticsExportLauncher = registerForActivityResult(
         ActivityResultContracts.CreateDocument("text/plain"),
@@ -114,19 +124,27 @@ class MainActivity : ComponentActivity() {
         val content = pendingDiagnosticsExport
         pendingDiagnosticsExport = null
         if (uri != null && content != null) {
-            runCatching {
-                contentResolver.openOutputStream(uri)?.use { it.write(content.toByteArray(Charsets.UTF_8)) }
-            }.onSuccess { settingsMessage = "診斷已匯出；內容不含 API Key、完整 URL、逐字稿或回答。" }
-                .onFailure { settingsMessage = "診斷匯出失敗：${it.javaClass.simpleName}" }
+            lifecycleScope.launch {
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        contentResolver.openOutputStream(uri)?.use {
+                            it.write(content.toByteArray(Charsets.UTF_8))
+                        }
+                    }
+                }
+                result.onSuccess {
+                    showFeedback("診斷已匯出；內容不含 API Key、完整 URL、逐字稿或回答。")
+                }.onFailure {
+                    showFeedback("診斷匯出失敗：${it.javaClass.simpleName}")
+                }
+            }
         }
     }
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        refreshDiagnostics()
-        refreshMusicApps()
-        refreshMusicCabinFavoriteAccess()
+        refreshAsync(rescheduleReminders = false)
         if (granted && startAfterPermissionGrant) {
             startAfterPermissionGrant = false
             startM1Service()
@@ -139,7 +157,7 @@ class MainActivity : ComponentActivity() {
     private val microphonePermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
-        refreshDiagnostics()
+        refreshDiagnosticsAsync()
         if (!granted) {
             startAfterPermissionGrant = false
             errorMessage = getString(R.string.microphone_permission_denied)
@@ -166,15 +184,18 @@ class MainActivity : ComponentActivity() {
         } else {
             result.data?.getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI)
         }
-        ReminderPreferences(applicationContext).setSoundUri(
-            uri ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
-        )
-        refreshReminderSound()
-        reminderMessage = "提醒鈴聲已更新。"
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) {
+                ReminderPreferences(applicationContext).setSoundUri(
+                    uri ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM),
+                )
+            }
+            refreshReminderSoundAsync()
+            showFeedback("提醒鈴聲已更新。")
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // 手機維持直式（原 Manifest 鎖定改為程式控制）；電視不受限，由系統橫向顯示。
         if (!DeviceUiMode.isTv(this)) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
@@ -184,14 +205,14 @@ class MainActivity : ComponentActivity() {
         settingsRepository = SettingsRepository(applicationContext)
         secretStore = AndroidKeystoreSecretStore(applicationContext)
         reminderManager = ReminderManager(applicationContext)
-        refreshDiagnostics()
-        refreshMusicApps()
-        refreshTtsEngines()
-        refreshReminders()
-        refreshReminderSound()
+
+        refreshMaskedLlmApiKeyAsync()
+        // 首次精準鬧鐘引導檢查交由緊接著執行的 onResume 統一承接，避免 onCreate 剛開的 job 立刻被 onResume 取消。
+        pendingOnboardingCheck = true
+
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
-                ReminderStore.changes.collect { refreshReminders() }
+                ReminderStore.changes.collect { refreshRemindersAsync() }
             }
         }
         lifecycleScope.launch {
@@ -199,7 +220,6 @@ class MainActivity : ComponentActivity() {
                 ReminderAlarmState.ringing.collect { alarmRinging = it }
             }
         }
-        showExactAlarmOnboarding = shouldShowExactAlarmOnboarding()
 
         setContent {
             val serviceRunning by ServiceStateRepository.running.collectAsStateWithLifecycle()
@@ -212,30 +232,45 @@ class MainActivity : ComponentActivity() {
                     serviceRunning = serviceRunning,
                     errorMessage = errorMessage,
                     assistantSettings = assistantSettings,
-                    maskedLlmApiKey = secretStore.maskedApiKey(),
-                    settingsMessage = settingsMessage,
+                    settingsSyncVersion = settingsSyncVersion,
+                    maskedLlmApiKey = maskedLlmApiKey,
+                    feedbackMessage = feedbackMessage,
                     testingConnection = testingConnection,
                     onPrimaryAction = {
                         if (serviceRunning) stopM1Service() else requestPermissionsAndStart()
                     },
                     onPauseOrResume = {
                         sendServiceAction(
-                            if (m1Diagnostics.phase == com.va.voiceassistant.orchestration.VoiceState.PAUSED) {
+                            if (m1Diagnostics.phase == VoiceState.PAUSED) {
                                 VoiceForegroundService.ACTION_RESUME
-                            } else VoiceForegroundService.ACTION_PAUSE,
+                            } else {
+                                VoiceForegroundService.ACTION_PAUSE
+                            },
                         )
                     },
+                    onCancelOrSilenceSession = {
+                        sendServiceAction(
+                            if (m1Diagnostics.phase == VoiceState.SPEAKING) {
+                                VoiceForegroundService.ACTION_SILENCE
+                            } else {
+                                VoiceForegroundService.ACTION_CANCEL
+                            },
+                        )
+                    },
+                    onChangeThemeMode = ::changeThemeMode,
                     onSaveSchedule = ::saveSchedule,
                     onOpenAppSettings = ::openAppSettings,
                     onOpenExactAlarmSettings = ::openExactAlarmSettings,
                     onOpenBatterySettings = ::openBatteryOptimizationSettings,
-                    onRefresh = ::refreshDiagnostics,
+                    onOpenSystemTtsSettings = ::openSystemTtsSettings,
+                    onRefresh = { refreshDiagnosticsAsync() },
                     onSaveSettings = ::saveSettings,
                     onTestConnection = ::testConnection,
                     onDeleteLlmApiKey = ::deleteLlmApiKey,
                     onTestTts = ::testTts,
                     onExportDiagnostics = { exportDiagnostics(m1Diagnostics, assistantSettings) },
                     onClearPrivateData = ::clearPrivateData,
+                    onShowFeedback = ::showFeedback,
                     showExactAlarmOnboarding = showExactAlarmOnboarding,
                     onOpenExactAlarmFromOnboarding = {
                         finishExactAlarmOnboarding()
@@ -256,7 +291,6 @@ class MainActivity : ComponentActivity() {
                     onLoadTtsVoices = ::loadTtsVoices,
                     scheduledReminders = scheduledReminders,
                     reminderSoundName = reminderSoundName,
-                    reminderMessage = reminderMessage,
                     onSaveReminder = ::saveReminder,
                     onDeleteReminder = ::deleteReminder,
                     onChooseReminderSound = ::openRingtonePicker,
@@ -272,7 +306,7 @@ class MainActivity : ComponentActivity() {
                     updateCanInstall = updateCanInstall,
                     updateChecking = updateChecking,
                     updateCheckMessage = updateCheckMessage,
-                      onCheckForUpdate = { checkAppUpdate(forceRefresh = true) },
+                    onCheckForUpdate = { checkAppUpdate(forceRefresh = true) },
                     onDownloadUpdate = ::downloadAndInstallUpdate,
                     onInstallUpdate = ::installDownloadedUpdate,
                     onOpenUpdateInstallPermission = ::openUpdateInstallPermission,
@@ -285,23 +319,13 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         if (::diagnosticsCollector.isInitialized) {
-            ReminderScheduler(applicationContext).rescheduleAll()
-            refreshDiagnostics()
-            refreshMusicApps()
-            refreshMusicCabinFavoriteAccess()
-            refreshOverlayPermission()
-            refreshReminders()
-            refreshReminderSound()
-            refreshUpdateDownloadState()
+            refreshAsync(rescheduleReminders = true)
         }
     }
 
     override fun onStart() {
         super.onStart()
         AssistantUiVisibility.onStart()
-        // Check on every foreground launch, including Activity recreation with
-        // a saved instance state. A failed check stays silent and does not hide
-        // an update that was already found in this Activity instance.
         checkAppUpdate()
         if (skipAutoStartOnNextStart) {
             skipAutoStartOnNextStart = false
@@ -326,6 +350,104 @@ class MainActivity : ComponentActivity() {
         super.onStop()
     }
 
+    private fun showFeedback(text: String) {
+        feedbackMessage = UiFeedbackMessage(feedbackId.incrementAndGet(), text)
+    }
+
+    /** 集中將所有檔案／PackageManager／RingtoneManager／Reminder I/O 移出主執行緒，避免前景切換卡頓。 */
+    private fun refreshAsync(
+        rescheduleReminders: Boolean,
+    ) {
+        val checkOnboarding = pendingOnboardingCheck
+        refreshJob?.cancel()
+        refreshJob = lifecycleScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                if (rescheduleReminders) {
+                    runCatching { ReminderScheduler(applicationContext).rescheduleAll() }
+                }
+                val collectedDiagnostics = diagnosticsCollector.collect()
+                val musicApps = MusicAppCatalog(applicationContext).compatibleApps()
+                val navApps = NavigationAppCatalog(applicationContext).availableApps()
+                val catalog = ttsCatalog ?: TtsEngineCatalog(applicationContext).also { ttsCatalog = it }
+                val defaultTts = runCatching {
+                    Settings.Secure.getString(contentResolver, "tts_default_synth")
+                }.getOrNull()
+                val engines = catalog.engines(defaultTts)
+                val reminders = reminderManager.pending()
+                val soundUri = ReminderPreferences(applicationContext).soundUri()
+                val soundTitle = runCatching {
+                    RingtoneManager.getRingtone(applicationContext, soundUri)?.getTitle(applicationContext)
+                }.getOrNull().takeUnless { it.isNullOrBlank() } ?: "系統預設鬧鐘"
+                val favoriteGranted = MusicCabinFavoriteAccess.isGranted(this@MainActivity)
+                val overlayGranted = Settings.canDrawOverlays(this@MainActivity)
+                val showOnboarding = if (checkOnboarding) {
+                    ExactAlarmOnboardingPolicy.shouldShow(
+                        apiLevel = Build.VERSION.SDK_INT,
+                        permissionGranted = collectedDiagnostics.exactAlarmPermissionGranted,
+                        promptAlreadyShown = getSharedPreferences(ONBOARDING_PREFERENCES, MODE_PRIVATE)
+                            .getBoolean(KEY_EXACT_ALARM_PROMPT_SHOWN, false),
+                    )
+                } else {
+                    null
+                }
+                LoadedScreenData(
+                    diagnostics = collectedDiagnostics,
+                    musicApps = musicApps,
+                    navApps = navApps,
+                    ttsEngines = engines,
+                    reminders = reminders,
+                    soundTitle = soundTitle,
+                    favoriteGranted = favoriteGranted,
+                    overlayGranted = overlayGranted,
+                    showOnboarding = showOnboarding,
+                )
+            }
+            diagnostics = loaded.diagnostics
+            compatibleMusicApps = loaded.musicApps
+            compatibleNavApps = loaded.navApps
+            ttsEngines = loaded.ttsEngines
+            scheduledReminders = loaded.reminders
+            reminderSoundName = loaded.soundTitle
+            musicCabinFavoriteAccessGranted = loaded.favoriteGranted
+            overlayPermissionGranted = loaded.overlayGranted
+            loaded.showOnboarding?.let {
+                pendingOnboardingCheck = false
+                showExactAlarmOnboarding = it
+            }
+            refreshUpdateDownloadStateAsync()
+        }
+    }
+
+    private fun refreshDiagnosticsAsync() {
+        lifecycleScope.launch {
+            diagnostics = withContext(Dispatchers.IO) { diagnosticsCollector.collect() }
+        }
+    }
+
+    private fun refreshMaskedLlmApiKeyAsync() {
+        lifecycleScope.launch {
+            maskedLlmApiKey = withContext(Dispatchers.IO) { secretStore.maskedApiKey() }
+        }
+    }
+
+    private fun refreshRemindersAsync() {
+        if (!::reminderManager.isInitialized) return
+        lifecycleScope.launch {
+            scheduledReminders = withContext(Dispatchers.IO) { reminderManager.pending() }
+        }
+    }
+
+    private fun refreshReminderSoundAsync() {
+        lifecycleScope.launch {
+            reminderSoundName = withContext(Dispatchers.IO) {
+                val uri = ReminderPreferences(applicationContext).soundUri()
+                runCatching {
+                    RingtoneManager.getRingtone(applicationContext, uri)?.getTitle(applicationContext)
+                }.getOrNull().takeUnless { it.isNullOrBlank() } ?: "系統預設鬧鐘"
+            }
+        }
+    }
+
     private fun requestPermissionsAndStart() {
         errorMessage = null
         startAfterPermissionGrant = true
@@ -345,12 +467,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun startM1Service() {
-        refreshDiagnostics()
-        if (!ServiceStartPolicy.canStart(
-                diagnostics.microphonePermissionGranted,
-                diagnostics.notificationPermissionGranted,
-            )
-        ) {
+        val micGranted = hasPermission(Manifest.permission.RECORD_AUDIO)
+        val notifyGranted = !ServiceStartPolicy.requiresNotificationPermission(Build.VERSION.SDK_INT) ||
+            hasPermission(POST_NOTIFICATIONS_PERMISSION)
+        if (!ServiceStartPolicy.canStart(micGranted, notifyGranted)) {
             errorMessage = getString(R.string.permissions_required)
             return
         }
@@ -360,16 +480,24 @@ class MainActivity : ComponentActivity() {
                 this,
                 Intent(this, VoiceForegroundService::class.java),
             )
-        } catch (exception: SecurityException) {
+        } catch (_: SecurityException) {
             errorMessage = getString(R.string.service_start_security_error)
-        } catch (exception: IllegalStateException) {
+        } catch (_: IllegalStateException) {
             errorMessage = getString(R.string.service_start_background_error)
         }
     }
 
     private fun stopM1Service() {
-        val stopIntent = Intent(this, VoiceForegroundService::class.java)
-        stopService(stopIntent)
+        stopService(Intent(this, VoiceForegroundService::class.java))
+    }
+
+    private fun changeThemeMode(themeMode: String) {
+        lifecycleScope.launch {
+            val current = settingsRepository.current()
+            if (current.themeMode != themeMode) {
+                settingsRepository.save(current.copy(themeMode = themeMode))
+            }
+        }
     }
 
     /** 儲存每日定時啟停並整組重排鬧鐘；關閉時排程器會取消既有鬧鐘。 */
@@ -377,38 +505,22 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch {
             settingsRepository.save(settings)
             val saved = settingsRepository.current()
-            VoiceScheduleScheduler(applicationContext).reschedule(saved)
-            settingsMessage = if (saved.scheduleEnabled) {
-                "定時啟停已儲存：每天 ${VoiceScheduleTimes.format(saved.scheduleStartMinutes)} 啟動、" +
-                    "${VoiceScheduleTimes.format(saved.scheduleStopMinutes)} 停止。"
-            } else {
-                "定時啟停已關閉。"
+            withContext(Dispatchers.IO) {
+                VoiceScheduleScheduler(applicationContext).reschedule(saved)
             }
+            showFeedback(
+                if (saved.scheduleEnabled) {
+                    "定時啟停已儲存：每天 ${VoiceScheduleTimes.format(saved.scheduleStartMinutes)} 啟動、" +
+                        "${VoiceScheduleTimes.format(saved.scheduleStopMinutes)} 停止。"
+                } else {
+                    "定時啟停已關閉。"
+                },
+            )
         }
     }
 
     private fun sendServiceAction(action: String) {
         startService(Intent(this, VoiceForegroundService::class.java).apply { this.action = action })
-    }
-
-    private fun refreshDiagnostics() {
-        diagnostics = diagnosticsCollector.collect()
-    }
-
-    private fun refreshMusicApps() {
-        compatibleMusicApps = MusicAppCatalog(applicationContext).compatibleApps()
-        compatibleNavApps = NavigationAppCatalog(applicationContext).availableApps()
-    }
-
-    /**
-     * 引擎清單讀取成本低，在 onCreate 取得一次；voice 清單要綁定引擎才拿得到，
-     * 交給設定頁在選項改變時呼叫 [loadTtsVoices]。
-     */
-    private fun refreshTtsEngines() {
-        val catalog = ttsCatalog ?: TtsEngineCatalog(applicationContext).also { ttsCatalog = it }
-        // 系統預設引擎存在 tts_default_synth；只讀取，用來在清單上標示「系統預設」。
-        val defaultEngine = Settings.Secure.getString(contentResolver, "tts_default_synth")
-        ttsEngines = catalog.engines(defaultEngine)
     }
 
     private fun loadTtsVoices(enginePackage: String?) {
@@ -425,44 +537,33 @@ class MainActivity : ComponentActivity() {
     private fun openMusicAppForSetup(packageName: String, appName: String) {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         if (launchIntent == null) {
-            settingsMessage = "找不到${appName.ifBlank { "音樂 App" }}，請重新選擇。"
-            refreshMusicApps()
+            showFeedback("找不到${appName.ifBlank { "音樂 App" }}，請重新選擇。")
+            refreshAsync(rescheduleReminders = false)
             return
         }
         runCatching {
             startActivity(launchIntent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
         }.onSuccess {
-            settingsMessage = "請依音樂 App 畫面完成必要授權，並先手動播放一首歌。"
+            showFeedback("請依音樂 App 畫面完成必要授權，並先手動播放一首歌。")
         }.onFailure {
-            settingsMessage = "無法開啟${appName.ifBlank { "音樂 App" }}：${it.javaClass.simpleName}"
+            showFeedback("無法開啟${appName.ifBlank { "音樂 App" }}：${it.javaClass.simpleName}")
         }
     }
 
     private fun openNavAppForSetup(packageName: String, appName: String) {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         if (launchIntent == null) {
-            settingsMessage = "找不到${appName.ifBlank { "導航 App" }}，請重新選擇。"
-            refreshMusicApps()
+            showFeedback("找不到${appName.ifBlank { "導航 App" }}，請重新選擇。")
+            refreshAsync(rescheduleReminders = false)
             return
         }
         runCatching {
             startActivity(launchIntent.addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
         }.onSuccess {
-            settingsMessage = "請依地圖 App 畫面完成歡迎畫面與位置授權，之後語音才能直接帶入路線。"
+            showFeedback("請依地圖 App 畫面完成歡迎畫面與位置授權，之後語音才能直接帶入路線。")
         }.onFailure {
-            settingsMessage = "無法開啟${appName.ifBlank { "導航 App" }}：${it.javaClass.simpleName}"
+            showFeedback("無法開啟${appName.ifBlank { "導航 App" }}：${it.javaClass.simpleName}")
         }
-    }
-
-    private fun refreshReminders() {
-        if (::reminderManager.isInitialized) scheduledReminders = reminderManager.pending()
-    }
-
-    private fun refreshReminderSound() {
-        val uri = ReminderPreferences(applicationContext).soundUri()
-        reminderSoundName = runCatching {
-            RingtoneManager.getRingtone(applicationContext, uri)?.getTitle(applicationContext)
-        }.getOrNull().takeUnless { it.isNullOrBlank() } ?: "系統預設鬧鐘"
     }
 
     private fun saveReminder(
@@ -471,50 +572,61 @@ class MainActivity : ComponentActivity() {
         triggerAtEpochMillis: Long,
         recurrence: ReminderRecurrence?,
     ) {
-        val result = runCatching {
-            if (id == null) {
-                reminderManager.create(message, triggerAtEpochMillis, recurrence)
-            } else {
-                reminderManager.update(id, message, triggerAtEpochMillis, recurrence)
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (id == null) {
+                        reminderManager.create(message, triggerAtEpochMillis, recurrence)
+                    } else {
+                        reminderManager.update(id, message, triggerAtEpochMillis, recurrence)
+                    }
+                }
             }
-        }
-        result.onSuccess {
-            reminderMessage = if (id == null) "提醒已新增。" else "提醒已更新。"
-            refreshReminders()
-            refreshDiagnostics()
-        }.onFailure {
-            reminderMessage = "提醒儲存失敗：${it.message ?: it.javaClass.simpleName}"
+            result.onSuccess {
+                showFeedback(if (id == null) "提醒已新增。" else "提醒已更新。")
+                refreshRemindersAsync()
+                refreshDiagnosticsAsync()
+            }.onFailure {
+                showFeedback("提醒儲存失敗：${it.message ?: it.javaClass.simpleName}")
+            }
         }
     }
 
     private fun deleteReminder(id: String) {
-        runCatching { reminderManager.delete(id) }.onSuccess {
-            reminderMessage = "提醒已刪除。"
-            refreshReminders()
-        }.onFailure {
-            reminderMessage = "提醒刪除失敗：${it.message ?: it.javaClass.simpleName}"
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) { runCatching { reminderManager.delete(id) } }
+            result.onSuccess {
+                showFeedback("提醒已刪除。")
+                refreshRemindersAsync()
+            }.onFailure {
+                showFeedback("提醒刪除失敗：${it.message ?: it.javaClass.simpleName}")
+            }
         }
     }
 
     private fun openRingtonePicker() {
-        val currentUri = ReminderPreferences(applicationContext).soundUri()
-        val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
-            putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
-            putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "選擇提醒鈴聲")
-            putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, currentUri)
-            putExtra(RingtoneManager.EXTRA_RINGTONE_DEFAULT_URI, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
-            putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
-            putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+        lifecycleScope.launch {
+            val currentUri = withContext(Dispatchers.IO) { ReminderPreferences(applicationContext).soundUri() }
+            val intent = Intent(RingtoneManager.ACTION_RINGTONE_PICKER).apply {
+                putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALARM)
+                putExtra(RingtoneManager.EXTRA_RINGTONE_TITLE, "選擇提醒鈴聲")
+                putExtra(RingtoneManager.EXTRA_RINGTONE_EXISTING_URI, currentUri)
+                putExtra(RingtoneManager.EXTRA_RINGTONE_DEFAULT_URI, RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
+                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_DEFAULT, true)
+                putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false)
+            }
+            runCatching { ringtonePickerLauncher.launch(intent) }
+                .onFailure { showFeedback("此裝置無法開啟鈴聲選擇器。") }
         }
-        runCatching { ringtonePickerLauncher.launch(intent) }
-            .onFailure { reminderMessage = "此裝置無法開啟鈴聲選擇器。" }
     }
 
-    private fun saveSettings(settings: AssistantSettings, llmApiKey: String) {
+    private fun saveSettings(settings: AssistantSettings, llmApiKey: String, restartIfRunning: Boolean) {
         lifecycleScope.launch {
             var connectionStillVerified = false
-            runCatching {
-                WakePhraseCompiler.compile(assets, settings.wakePhrase)
+            val result = runCatching {
+                withContext(Dispatchers.IO) {
+                    WakePhraseCompiler.compile(assets, settings.wakePhrase)
+                }
                 val current = settingsRepository.current()
                 val providerUnchanged = settings.baseUrl.trim() == current.baseUrl &&
                     settings.model.trim() == current.model &&
@@ -522,17 +634,52 @@ class MainActivity : ComponentActivity() {
                     llmApiKey.isBlank()
                 connectionStillVerified = current.connectionVerified && providerUnchanged
                 settingsRepository.save(
-                    settings.copy(connectionVerified = connectionStillVerified),
+                    settings.copy(
+                        themeMode = current.themeMode,
+                        scheduleEnabled = current.scheduleEnabled,
+                        scheduleStartMinutes = current.scheduleStartMinutes,
+                        scheduleStopMinutes = current.scheduleStopMinutes,
+                        connectionVerified = connectionStillVerified,
+                    ),
                 )
-                if (llmApiKey.isNotBlank()) secretStore.saveApiKey(llmApiKey.toCharArray())
-            }.onSuccess {
-                settingsMessage = if (connectionStillVerified) {
-                    "設定已儲存。"
+                if (llmApiKey.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        secretStore.saveApiKey(llmApiKey.toCharArray())
+                    }
+                    refreshMaskedLlmApiKeyAsync()
+                }
+            }
+            result.onSuccess {
+                settingsSyncVersion++
+                if (restartIfRunning && ServiceStateRepository.running.value) {
+                    stopM1Service()
+                    val stopped = withTimeoutOrNull(3_000L) {
+                        ServiceStateRepository.running.first { !it }
+                    } != null
+                    VoiceForegroundService.awaitResourcesReleased()
+                    if (stopped) {
+                        startM1Service()
+                        showFeedback(
+                            if (connectionStillVerified) {
+                                "設定已儲存並重新啟動語音助理套用。"
+                            } else {
+                                "設定已儲存並重啟服務；若修改了模型端點請記得按「測試 LLM 連線」。"
+                            },
+                        )
+                    } else {
+                        showFeedback("設定已儲存；請手動重新啟動語音助理套用。")
+                    }
                 } else {
-                    "設定已儲存；請按「測試 LLM 連線」後再啟動服務。"
+                    showFeedback(
+                        if (connectionStillVerified) {
+                            "設定已儲存。"
+                        } else {
+                            "設定已儲存；請按「測試 LLM 連線」後再啟動服務。"
+                        },
+                    )
                 }
             }.onFailure {
-                settingsMessage = "設定儲存失敗：${it.message ?: it.javaClass.simpleName}"
+                showFeedback("設定儲存失敗：${it.message ?: it.javaClass.simpleName}")
             }
         }
     }
@@ -540,29 +687,47 @@ class MainActivity : ComponentActivity() {
     private fun testConnection(settings: AssistantSettings, apiKey: String) {
         if (testingConnection) return
         testingConnection = true
-        settingsMessage = "正在測試 DNS、TLS、認證、Model 與 Endpoint…"
+        showFeedback("正在測試 DNS、TLS、認證、Model 與 Endpoint…")
         lifecycleScope.launch {
             var provider: OpenAiCompatibleLlmProvider? = null
             runCatching {
-                WakePhraseCompiler.compile(assets, settings.wakePhrase)
-                settingsRepository.save(settings.copy(connectionVerified = false))
-                if (apiKey.isNotBlank()) secretStore.saveApiKey(apiKey.toCharArray())
+                withContext(Dispatchers.IO) {
+                    WakePhraseCompiler.compile(assets, settings.wakePhrase)
+                }
+                val current = settingsRepository.current()
+                val merged = settings.copy(
+                    themeMode = current.themeMode,
+                    scheduleEnabled = current.scheduleEnabled,
+                    scheduleStartMinutes = current.scheduleStartMinutes,
+                    scheduleStopMinutes = current.scheduleStopMinutes,
+                    connectionVerified = false,
+                )
+                settingsRepository.save(merged)
+                if (apiKey.isNotBlank()) {
+                    withContext(Dispatchers.IO) {
+                        secretStore.saveApiKey(apiKey.toCharArray())
+                    }
+                    refreshMaskedLlmApiKeyAsync()
+                }
+                settingsSyncVersion++
                 provider = OpenAiCompatibleLlmProvider(
-                    settings = settings,
+                    settings = merged,
                     apiKeyProvider = secretStore::readApiKey,
                     allowHttp = BuildConfig.DEBUG,
                 )
                 provider.healthCheck()
             }.onSuccess { result ->
                 settingsRepository.markConnectionVerified(result.success)
-                settingsMessage = if (result.success) {
-                    "連線成功（${result.latencyMs} ms）：${result.message}"
-                } else {
-                    "連線失敗於 ${result.stage}${result.httpStatus?.let { "（HTTP $it）" }.orEmpty()}：${result.message}"
-                }
+                showFeedback(
+                    if (result.success) {
+                        "連線成功（${result.latencyMs} ms）：${result.message}"
+                    } else {
+                        "連線失敗於 ${result.stage}${result.httpStatus?.let { "（HTTP $it）" }.orEmpty()}：${result.message}"
+                    },
+                )
             }.onFailure {
                 settingsRepository.markConnectionVerified(false)
-                settingsMessage = "連線設定無效：${it.message ?: it.javaClass.simpleName}"
+                showFeedback("連線設定無效：${it.message ?: it.javaClass.simpleName}")
             }
             provider?.close()
             testingConnection = false
@@ -570,9 +735,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun deleteLlmApiKey() {
-        secretStore.deleteApiKey()
-        lifecycleScope.launch { settingsRepository.markConnectionVerified(false) }
-        settingsMessage = "LLM API Key 已刪除。"
+        lifecycleScope.launch {
+            withContext(Dispatchers.IO) { secretStore.deleteApiKey() }
+            settingsRepository.markConnectionVerified(false)
+            maskedLlmApiKey = "未設定"
+            showFeedback("LLM API Key 已刪除。")
+        }
     }
 
     private fun testTts(settings: AssistantSettings) {
@@ -582,9 +750,9 @@ class MainActivity : ComponentActivity() {
                 val status = engine.initialize()
                 check(status.available) { status.message }
                 engine.speak("${settings.wakePhrase}語音測試完成。")
-                settingsMessage = "TTS 測試完成：${status.engine}，${status.voice}"
+                showFeedback("TTS 測試完成：${status.engine}，${status.voice}")
             } catch (error: Exception) {
-                settingsMessage = "TTS 測試失敗：${error.message ?: error.javaClass.simpleName}"
+                showFeedback("TTS 測試失敗：${error.message ?: error.javaClass.simpleName}")
             } finally {
                 engine.close()
             }
@@ -614,24 +782,27 @@ class MainActivity : ComponentActivity() {
     private fun clearPrivateData() {
         lifecycleScope.launch {
             settingsRepository.clear()
-            ReminderScheduler(applicationContext).cancelAll()
-            ReminderPreferences(applicationContext).clear()
-            secretStore.deleteApiKey()
-            deleteLegacyAudioApiKey()
+            withContext(Dispatchers.IO) {
+                ReminderScheduler(applicationContext).cancelAll()
+                VoiceScheduleScheduler(applicationContext).reschedule(AssistantSettings())
+                ReminderPreferences(applicationContext).clear()
+                secretStore.deleteApiKey()
+                deleteLegacyAudioApiKey()
+                getSharedPreferences(ONBOARDING_PREFERENCES, MODE_PRIVATE).edit { clear() }
+            }
             M1DiagnosticsRepository.clearDiagnostics()
-            getSharedPreferences(ONBOARDING_PREFERENCES, MODE_PRIVATE).edit { clear() }
-            settingsMessage = "設定、API Key、排程提醒、記憶體內逐字稿／回答與診斷已清除。"
-            refreshReminders()
-            refreshReminderSound()
+            maskedLlmApiKey = "未設定"
+            settingsSyncVersion++
+            showFeedback("設定、API Key、排程提醒、記憶體內逐字稿／回答與診斷已清除。")
+            refreshRemindersAsync()
+            refreshReminderSoundAsync()
         }
     }
 
-    /** 提醒頁的「停止鈴聲」：沿用鬧鐘指令通道，只在鈴聲響起時送出停止。 */
     private fun stopAlarmRinging() {
         AndroidAlarmActionExecutor(applicationContext).stop()
     }
 
-    /** 按「稍後」：記住被忽略的版本並讓狀態訊息一致（卡片消失後設定頁不再顯示「發現新版本」）。 */
     private fun ignoreUpdate() {
         val tag = appUpdate?.versionTag ?: return
         updateIgnoredVersion = tag
@@ -651,16 +822,12 @@ class MainActivity : ComponentActivity() {
                 appUpdate = info
                 when {
                     info == null -> Unit
-                    // 手動「立即檢查更新」是使用者主動關心，解除同版本忽略讓卡片與下載按鈕回來；
-                    // 自動檢查只在出現不同版本時解除，避免亮屏重檢把「稍後」蓋掉。
                     forceRefresh || info.versionTag != updateIgnoredVersion -> updateIgnoredVersion = null
                 }
-                // 已安裝版本的暫存 APK 只能是殘檔（安裝會殺程序、沒機會自己清），
-                // 依檔名標籤與本地版本比對清除，避免之後被誤標成「更新已下載完成」。
                 withContext(Dispatchers.IO) {
                     AppUpdateDownloader.removeStaleStagedApks(applicationContext, BuildConfig.VERSION_NAME)
                 }
-                refreshUpdateDownloadState(info)
+                refreshUpdateDownloadStateAsync(info)
                 updateCheckMessage = when {
                     info == null -> "目前已是最新版本"
                     info.versionTag == updateIgnoredVersion ->
@@ -677,27 +844,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun refreshUpdateDownloadState(info: AppUpdateInfo? = appUpdate) {
-        updateCanInstall = !AppUpdateDownloader.needsInstallPermission(this)
-        if (info == null) {
-            updateDownloaded = false
-            updateHasPartialDownload = false
-            return
-        }
-
-        val staged = AppUpdateDownloader.updateApkFile(this, info.versionTag)
-        AppUpdateDownloader.removeOtherStagedApks(staged)
-        val expected = info.sizeBytes.takeIf { it > 0L }
-        updateDownloaded = staged.isFile && staged.length() > 0L &&
-            (expected == null || staged.length() == expected)
-        val partialLength = AppUpdateDownloader.partialDownloadLength(staged)
-        updateHasPartialDownload = !updateDownloaded && partialLength > 0L
-        if (!updateDownloading) {
-            updateProgress = when {
-                updateDownloaded -> 100
-                expected != null -> ((partialLength * 100L) / expected).toInt().coerceIn(0, 99)
-                else -> 0
+    private fun refreshUpdateDownloadStateAsync(info: AppUpdateInfo? = appUpdate) {
+        lifecycleScope.launch {
+            val state = withContext(Dispatchers.IO) {
+                val canInstall = !AppUpdateDownloader.needsInstallPermission(this@MainActivity)
+                if (info == null) {
+                    UpdateDownloadState(canInstall = canInstall)
+                } else {
+                    val staged = AppUpdateDownloader.updateApkFile(this@MainActivity, info.versionTag)
+                    AppUpdateDownloader.removeOtherStagedApks(staged)
+                    val expected = info.sizeBytes.takeIf { it > 0L }
+                    val downloaded = staged.isFile && staged.length() > 0L &&
+                        (expected == null || staged.length() == expected)
+                    val partialLength = AppUpdateDownloader.partialDownloadLength(staged)
+                    val hasPartial = !downloaded && partialLength > 0L
+                    val progress = when {
+                        downloaded -> 100
+                        expected != null -> ((partialLength * 100L) / expected).toInt().coerceIn(0, 99)
+                        else -> 0
+                    }
+                    UpdateDownloadState(
+                        canInstall = canInstall,
+                        downloaded = downloaded,
+                        hasPartial = hasPartial,
+                        progress = progress,
+                    )
+                }
             }
+            updateCanInstall = state.canInstall
+            updateDownloaded = state.downloaded
+            updateHasPartialDownload = state.hasPartial
+            if (!updateDownloading) updateProgress = state.progress
         }
     }
 
@@ -705,8 +882,8 @@ class MainActivity : ComponentActivity() {
         val info = appUpdate ?: return
         if (updateDownloading) return
         updateDownloading = true
-        refreshUpdateDownloadState(info)
-        settingsMessage = "正在 App 內下載更新…"
+        refreshUpdateDownloadStateAsync(info)
+        showFeedback("正在 App 內下載更新…")
         lifecycleScope.launch {
             try {
                 AppUpdateDownloader.downloadApk(
@@ -732,17 +909,19 @@ class MainActivity : ComponentActivity() {
                 updateHasPartialDownload = false
                 updateProgress = 100
                 updateCanInstall = !AppUpdateDownloader.needsInstallPermission(this@MainActivity)
-                settingsMessage = if (updateCanInstall) {
-                    "更新已下載完成，請按「安裝更新」。"
-                } else {
-                    "更新已下載完成，請允許安裝未知應用後再按「安裝更新」。"
-                }
+                showFeedback(
+                    if (updateCanInstall) {
+                        "更新已下載完成，請按「安裝更新」。"
+                    } else {
+                        "更新已下載完成，請允許安裝未知應用後再按「安裝更新」。"
+                    },
+                )
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 updateDownloading = false
-                refreshUpdateDownloadState(info)
-                settingsMessage = "更新下載失敗，可稍後繼續下載：${error.message ?: error.javaClass.simpleName}"
+                refreshUpdateDownloadStateAsync(info)
+                showFeedback("更新下載失敗，可稍後繼續下載：${error.message ?: error.javaClass.simpleName}")
             }
         }
     }
@@ -751,8 +930,8 @@ class MainActivity : ComponentActivity() {
         val info = appUpdate ?: return
         val apk = AppUpdateDownloader.updateApkFile(this, info.versionTag)
         if (!apk.isFile || apk.length() == 0L) {
-            refreshUpdateDownloadState(info)
-            settingsMessage = "更新檔尚未下載完成，請先按下載更新。"
+            refreshUpdateDownloadStateAsync(info)
+            showFeedback("更新檔尚未下載完成，請先按下載更新。")
             return
         }
         if (AppUpdateDownloader.needsInstallPermission(this)) {
@@ -762,17 +941,25 @@ class MainActivity : ComponentActivity() {
         runCatching {
             startActivity(AppUpdateDownloader.installIntent(this, apk))
         }.onFailure {
-            settingsMessage = "無法開啟安裝：${it.message ?: it.javaClass.simpleName}"
+            showFeedback("無法開啟安裝：${it.message ?: it.javaClass.simpleName}")
         }
     }
 
     private fun openUpdateInstallPermission() {
-        settingsMessage = "請允許「安裝未知應用」，再回來按「安裝更新」。"
+        showFeedback("請允許「安裝未知應用」，再回來按「安裝更新」。")
         runCatching {
             startActivity(AppUpdateDownloader.installPermissionIntent(this))
         }.onFailure {
-            settingsMessage = "無法開啟安裝權限設定：${it.message ?: it.javaClass.simpleName}"
+            showFeedback("無法開啟安裝權限設定：${it.message ?: it.javaClass.simpleName}")
         }
+    }
+
+    private fun openSystemTtsSettings() {
+        runCatching { startActivity(Intent("com.android.settings.TTS_SETTINGS")) }
+            .onFailure {
+                runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
+                    .onFailure { showFeedback("此裝置無法開啟文字轉語音設定。") }
+            }
     }
 
     private fun formatBytes(bytes: Long): String {
@@ -783,15 +970,6 @@ class MainActivity : ComponentActivity() {
 
     private fun hasPermission(permission: String): Boolean =
         ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED
-
-    private fun refreshMusicCabinFavoriteAccess() {
-        musicCabinFavoriteAccessGranted = MusicCabinFavoriteAccess.isGranted(this)
-    }
-
-    /** 「顯示在其他應用程式上層」授權後不會主動通知，回前景時重讀一次以更新設定頁提示。 */
-    private fun refreshOverlayPermission() {
-        overlayPermissionGranted = Settings.canDrawOverlays(this)
-    }
 
     private fun openOverlayPermissionSettings() {
         val intent = Intent(
@@ -831,19 +1009,31 @@ class MainActivity : ComponentActivity() {
             .onFailure { openAppSettings() }
     }
 
-    private fun shouldShowExactAlarmOnboarding(): Boolean = ExactAlarmOnboardingPolicy.shouldShow(
-        apiLevel = Build.VERSION.SDK_INT,
-        permissionGranted = diagnostics.exactAlarmPermissionGranted,
-        promptAlreadyShown = getSharedPreferences(ONBOARDING_PREFERENCES, MODE_PRIVATE)
-            .getBoolean(KEY_EXACT_ALARM_PROMPT_SHOWN, false),
-    )
-
     private fun finishExactAlarmOnboarding() {
         getSharedPreferences(ONBOARDING_PREFERENCES, MODE_PRIVATE).edit {
             putBoolean(KEY_EXACT_ALARM_PROMPT_SHOWN, true)
         }
         showExactAlarmOnboarding = false
     }
+
+    private data class LoadedScreenData(
+        val diagnostics: DeviceDiagnostics,
+        val musicApps: List<MusicAppOption>,
+        val navApps: List<NavigationAppOption>,
+        val ttsEngines: List<TtsEngineOption>,
+        val reminders: List<ScheduledReminder>,
+        val soundTitle: String,
+        val favoriteGranted: Boolean,
+        val overlayGranted: Boolean,
+        val showOnboarding: Boolean?,
+    )
+
+    private data class UpdateDownloadState(
+        val canInstall: Boolean,
+        val downloaded: Boolean = false,
+        val hasPartial: Boolean = false,
+        val progress: Int = 0,
+    )
 
     companion object {
         private const val POST_NOTIFICATIONS_PERMISSION = "android.permission.POST_NOTIFICATIONS"

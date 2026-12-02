@@ -9,6 +9,12 @@ import com.va.voiceassistant.asr.AsrResult
 import com.va.voiceassistant.orchestration.VoiceState
 import com.va.voiceassistant.tts.MarkdownSpeechCleaner
 
+data class ConversationTurn(
+    val id: Long,
+    val userText: String,
+    val assistantText: String,
+)
+
 data class M1DiagnosticsSnapshot(
     val phase: VoiceState = VoiceState.STOPPED,
     val audioFrameCount: Long = 0,
@@ -43,6 +49,7 @@ data class M1DiagnosticsSnapshot(
     val audioQueueDepth: Int = 0,
     val audioQueueHighWaterMark: Int = 0,
     val serviceRestartCount: Long = 0,
+    val recentTurns: List<ConversationTurn> = emptyList(),
 )
 
 object M1DiagnosticsRepository {
@@ -77,10 +84,28 @@ object M1DiagnosticsRepository {
     private val audioQueueDepth = AtomicLong(0)
     private val audioQueueHighWaterMark = AtomicLong(0)
     private val serviceRestartCount = AtomicLong(0)
+    private val turnIdGenerator = AtomicLong(0)
+    private val recentTurns = AtomicReference<List<ConversationTurn>>(emptyList())
     private val mutableSnapshot = MutableStateFlow(M1DiagnosticsSnapshot())
 
     val snapshot = mutableSnapshot.asStateFlow()
     val ringLog = SafeRingLog()
+
+    fun hasObservers(): Boolean = mutableSnapshot.subscriptionCount.value > 0
+
+    /** 僅保留在 process 記憶體供「對話」頁顯示近期紀錄；不寫入 ring log 或診斷匯出。 */
+    fun recordConversationTurn(userText: String, assistantText: String) {
+        val cleanUser = userText.trim().take(MAX_VISIBLE_TRANSCRIPT)
+        val cleanAssistant = MarkdownSpeechCleaner.clean(assistantText).trim().take(MAX_VISIBLE_TRANSCRIPT)
+        if (cleanUser.isBlank() && cleanAssistant.isBlank()) return
+        val next = ConversationTurn(
+            id = turnIdGenerator.incrementAndGet(),
+            userText = cleanUser,
+            assistantText = cleanAssistant,
+        )
+        recentTurns.updateAndGet { current -> (current + next).takeLast(MAX_RECENT_TURNS) }
+        publish()
+    }
 
     fun resetForStart(modelIdValue: String, modelSha256Value: String) {
         serviceRestartCount.incrementAndGet()
@@ -226,6 +251,7 @@ object M1DiagnosticsRepository {
         transcriptHash.set("—")
         answerPreview.set("")
         answerHash.set("—")
+        recentTurns.set(emptyList())
         lastError.set(null)
         publish()
     }
@@ -297,6 +323,7 @@ object M1DiagnosticsRepository {
             audioQueueDepth = audioQueueDepth.get().toInt(),
             audioQueueHighWaterMark = audioQueueHighWaterMark.get().toInt(),
             serviceRestartCount = serviceRestartCount.get(),
+            recentTurns = recentTurns.get(),
         )
     }
 
@@ -322,4 +349,5 @@ object M1DiagnosticsRepository {
     }
 
     private const val MAX_VISIBLE_TRANSCRIPT = 2_000
+    private const val MAX_RECENT_TURNS = 12
 }

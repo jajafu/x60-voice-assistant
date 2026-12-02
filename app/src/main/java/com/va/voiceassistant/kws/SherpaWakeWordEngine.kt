@@ -19,6 +19,7 @@ class SherpaWakeWordEngine(
     private var spotter: KeywordSpotter? = null
     private var stream: OnlineStream? = null
     private var lastWakeElapsedMs = Long.MIN_VALUE
+    private var waveformBuffer = FloatArray(AudioCaptureEngine.FRAME_SAMPLES)
 
     init {
         val keywordSpec = WakePhraseCompiler.compile(assetManager, wakePhrase)
@@ -60,7 +61,15 @@ class SherpaWakeWordEngine(
     override fun accept(frame: AudioFrame): Boolean {
         val activeSpotter = checkNotNull(spotter) { "KWS is closed" }
         val activeStream = checkNotNull(stream) { "KWS is closed" }
-        val samples = FloatArray(frame.samples.size) { frame.samples[it] / 32768.0f }
+        val frameSize = frame.samples.size
+        val samples = if (waveformBuffer.size == frameSize) {
+            waveformBuffer
+        } else {
+            FloatArray(frameSize).also { waveformBuffer = it }
+        }
+        for (i in 0 until frameSize) {
+            samples[i] = frame.samples[i] / 32768.0f
+        }
         activeStream.acceptWaveform(samples, AudioCaptureEngine.SAMPLE_RATE_HZ)
         while (activeSpotter.isReady(activeStream)) {
             activeSpotter.decode(activeStream)

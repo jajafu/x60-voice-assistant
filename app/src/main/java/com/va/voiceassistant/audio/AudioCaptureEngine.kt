@@ -200,8 +200,9 @@ class AudioCaptureEngine(
 
     override fun isRunning(): Boolean = running.get()
 
-    override suspend fun nextFrame(timeoutMs: Long): AudioFrame? = withContext(Dispatchers.IO) {
-        frameQueue.poll(timeoutMs)
+    override suspend fun nextFrame(timeoutMs: Long): AudioFrame? {
+        frameQueue.pollNow()?.let { return it }
+        return withContext(Dispatchers.IO) { frameQueue.poll(timeoutMs) }
     }
 
     fun isStalled(nowElapsedMs: Long, thresholdMs: Long = 3_000): Boolean =

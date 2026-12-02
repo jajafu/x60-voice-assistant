@@ -244,3 +244,16 @@
 - **驗證**：`test`（275 項，含新增 `VoiceScheduleTimesTest`、`VoiceSchedulePlannerTest`）、`lint`、`assembleDebug` 通過。Android 14+ 手機背景啟動／麥克風 while-in-use 限制與 TV 全自動行為**待真機驗收**（`docs/testing.md`「每日定時啟動／停止」）。
 - 版號 `1.1.0`／`versionCode 52`（批次行為變更且交付 APK；版號由 1.0.N 進到 1.1.0 對應電視支援大批功能，使用者要求升版以讓已安裝 App 偵測更新）。以標籤 `v1.1.0` 觸發 release 建置並發布 GitHub Release。
 
+
+## 1.1.1（2026-12-02，task/optimize-tts-perf-ui，使用者核准：TTS 音量放大、效能精簡與 UI/UX 升級）
+
+- **TTS 音量真正放大與焦點穩定**：Android `KEY_PARAM_VOLUME` 上限為 `1.0f`（部分廠商甚至忽略），導致設定頁 `> 1.0` 完全沒有放大效果。`AndroidTtsEngine` 改為優先透過 `synthesizeToFile` 合成至暫存 WAV，以自有 `AudioTrack` + `PcmAudioGain`（0.0–1.0 線性衰減、1.0–2.0 搭配平滑 Soft Limiter 防削波）+ `LoudnessEnhancer`（最高 +900 mB）播放，播畢即刪暫存檔；若個別引擎不支援合成至檔案則自動回退原生 `speak()`。`SpeechOutputEngine` 新增可選 `beginSpeakingSession()`／`endSpeakingSession()`，整輪多句回答只申請一次 Audio Focus。新增 `bargeInEnabled`（預設 `true`）供使用者選擇朗讀期間是否開啟麥克風插話監聽。
+- **效能優化與體積精簡**：
+  - `MainActivity` 快取 `maskedLlmApiKey` 並將 `onCreate`／`onResume` 所有檔案、PackageManager、RingtoneManager 與 Reminder I/O 移入 `Dispatchers.IO`，根除每秒重組時在主執行緒跑 Keystore AES-GCM 解密。
+  - `SherpaVadEngine` 改用 primitive `FloatArray(512)` 緩衝區取代 `ArrayDeque<Short>` 裝箱；`SherpaWakeWordEngine` 重用 `FloatArray`；`AudioCaptureEngine` 優先非阻塞 `pollNow()`；`WakeAcknowledgementPlayer` 延遲初始化 `ToneGenerator` 與執行緒。
+  - `VoiceOrchestrator` 將 `LlmTranscriptCorrector` 移入可取消的 `stateJob`，避免等待 HTTP 期間阻塞 `processCommands()`。
+  - `VoiceForegroundService` 並行載入 KWS 與 VAD 模型、改以 Flow 訂閱狀態即時更新常駐通知，背景無 UI 訂閱時略過每秒診斷快照發布。
+  - Release 啟用 R8 縮減與資源壓縮（`isMinifyEnabled = true`、`isShrinkResources = true`），並排除 `libsherpa-onnx-jni.so` 未相依的 `libsherpa-onnx-c-api.so`／`libsherpa-onnx-cxx-api.so`，維持單一雙 ABI `app-release.apk` 以相容既有更新與 CI 流程。
+- **UI/UX 升級與模組拆分**：将 2,157 行的 `DeviceDiagnosticsScreen.kt` 拆為獨立頁面與共用元件；底部導覽整併為 3 分頁（對話／提醒／設定），原「模型」分頁與 LLM 進階參數歸位「設定 → AI 模型與連線」，「定時啟停」移入設定頁並在對話頁改以膠囊顯示；對話頁新增動態 `VoiceOrb`、即時「閉嘴／取消本輪」按鈕與近期記憶體對話歷史（含複製）；設定頁解除外觀鎖定改即時套用、移除系統 ASR 失效的「最短語音／結尾靜音」UI 欄位、修正「系統預設」引擎名稱與「語音聲音」命名、新增系統 TTS 設定捷徑、浮動未儲存儲存列（支援一鍵儲存並重啟套用）、破壞性操作補齊二次確認、統一 `SnackbarHost` 消除訊息串台，並為 Android TV 加上左側 `NavigationRail` 與置中最大寬度版面。
+- **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug assembleRelease` 全部通過（Debug／Release 單元測試各 282 項、0 失敗 0 跳過）；Release DEX 由 9.89 MB（3 檔）縮至 1.46 MB（1 檔），雙 ABI Release APK 為 51.37 MB（未簽章 SHA-256 `E0E2238E64BDB99AC4F7C55C9AD821CA0A657F40CDAC9ECC257F2FF806E85C2B`），Debug APK 為 63.16 MB（SHA-256 `3758A80D5933FDBD65729D51A8E010E748C7523F1E16A97856B0A9C9D7FB9075`）。已於 MuMu `vmindex 0`（Android 15／API 35，arm64-v8a）完成覆蓋安裝（51→53）、啟動（`MainActivity` 在前景、PID 穩定、`logcat` 無致命錯誤）與三頁／夜間即時切換／浮動儲存列截圖檢視。TTS 放大實際聽感、短句尾音、真人語音、鎖屏與首次 R8 Release APK 實測**待真機驗收**。
+- 版號 `1.1.1`／`versionCode 53`（行為與 UI 變更且交付新 APK；以 `v1.1.1` 標籤觸發 GitHub Release 建置）。

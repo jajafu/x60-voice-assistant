@@ -15,8 +15,8 @@ android {
         applicationId = "com.va.voiceassistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 52
-        versionName = "1.1.0"
+        versionCode = 53
+        versionName = "1.1.1"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -42,7 +42,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -70,6 +71,14 @@ android {
 
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        // libsherpa-onnx-jni.so 僅相依 libonnxruntime.so 與系統庫，不含 c-api/cxx-api；
+        // 排除 AAR 附帶的 C/C++ API 原生庫，可在雙 ABI 下省去約 9 MB 體積。
+        jniLibs {
+            excludes += listOf(
+                "**/libsherpa-onnx-c-api.so",
+                "**/libsherpa-onnx-cxx-api.so",
+            )
+        }
     }
 }
 

@@ -54,6 +54,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.TTS_VOLUME] = settings.ttsVolume
             prefs[Keys.SPEECH_RATE] = settings.speechRate
             prefs[Keys.PITCH] = settings.pitch
+            prefs[Keys.BARGE_IN_ENABLED] = settings.bargeInEnabled
             prefs[Keys.SCHEDULE_ENABLED] = settings.scheduleEnabled
             prefs[Keys.SCHEDULE_START_MINUTES] = settings.scheduleStartMinutes
             prefs[Keys.SCHEDULE_STOP_MINUTES] = settings.scheduleStopMinutes
@@ -101,6 +102,7 @@ class SettingsRepository(private val context: Context) {
         ttsVolume = prefs[Keys.TTS_VOLUME] ?: AssistantSettings.DEFAULT_TTS_VOLUME,
         speechRate = prefs[Keys.SPEECH_RATE] ?: 1.0f,
         pitch = prefs[Keys.PITCH] ?: 1.0f,
+        bargeInEnabled = prefs[Keys.BARGE_IN_ENABLED] ?: AssistantSettings.DEFAULT_BARGE_IN_ENABLED,
         scheduleEnabled = prefs[Keys.SCHEDULE_ENABLED] ?: false,
         scheduleStartMinutes = prefs[Keys.SCHEDULE_START_MINUTES]
             ?: AssistantSettings.DEFAULT_SCHEDULE_START_MINUTES,
@@ -141,6 +143,7 @@ class SettingsRepository(private val context: Context) {
         val TTS_VOLUME = floatPreferencesKey("tts_volume")
         val SPEECH_RATE = floatPreferencesKey("tts_speech_rate")
         val PITCH = floatPreferencesKey("tts_pitch")
+        val BARGE_IN_ENABLED = booleanPreferencesKey("tts_barge_in_enabled")
         val SCHEDULE_ENABLED = booleanPreferencesKey("schedule_enabled")
         val SCHEDULE_START_MINUTES = intPreferencesKey("schedule_start_minutes")
         val SCHEDULE_STOP_MINUTES = intPreferencesKey("schedule_stop_minutes")

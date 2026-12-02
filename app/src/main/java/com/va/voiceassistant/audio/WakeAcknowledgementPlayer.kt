@@ -1,36 +1,48 @@
 package com.va.voiceassistant.audio
 
-import android.media.AudioManager
+import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
-import android.content.Context
+import android.media.AudioManager
 import android.media.ToneGenerator
 import com.va.voiceassistant.tts.SpeechOutputEngine
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
     private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change <= AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) synchronized(toneLock) { toneGenerator.stopTone() }
+        if (change <= AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) synchronized(toneLock) { toneGenerator?.stopTone() }
     }
     private var focusRequest: AudioFocusRequest? = null
-    private val executor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "voiceassistant-wake-ack")
-    }
 
     @Volatile
     private var released = false
     private val toneLock = Any()
-    private val toneGenerator = ToneGenerator(AudioManager.STREAM_MUSIC, TONE_VOLUME_PERCENT)
+
+    // 僅在 TTS 不可用而需要退回提示音時才建立 ToneGenerator 與執行緒，避免平常閒置佔用資源。
+    private var executor: ExecutorService? = null
+    private var toneGenerator: ToneGenerator? = null
 
     fun play() {
-        if (released) return
-        executor.execute {
-            synchronized(toneLock) {
-                if (!released) toneGenerator.startTone(ToneGenerator.TONE_PROP_ACK, TONE_DURATION_MS)
+        synchronized(toneLock) {
+            if (released) return
+            val worker = executor ?: Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "voiceassistant-wake-ack")
+            }.also { executor = it }
+            runCatching {
+                worker.execute {
+                    synchronized(toneLock) {
+                        if (released) return@execute
+                        val generator = toneGenerator
+                            ?: runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, TONE_VOLUME_PERCENT) }
+                                .getOrNull()
+                                ?.also { toneGenerator = it }
+                        generator?.startTone(ToneGenerator.TONE_PROP_ACK, TONE_DURATION_MS)
+                    }
+                }
             }
         }
     }
@@ -47,15 +59,22 @@ class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
             }
         }
         requestFocus()
-        play()
-        delay(TONE_DURATION_MS.toLong() + 30L)
-        abandonFocus()
+        try {
+            play()
+            delay(TONE_DURATION_MS.toLong() + 30L)
+        } finally {
+            abandonFocus()
+        }
     }
 
     override fun release() {
         released = true
-        executor.shutdownNow()
-        synchronized(toneLock) { toneGenerator.release() }
+        synchronized(toneLock) {
+            executor?.shutdownNow()
+            executor = null
+            runCatching { toneGenerator?.release() }
+            toneGenerator = null
+        }
         abandonFocus()
     }
 

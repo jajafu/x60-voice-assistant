@@ -25,6 +25,8 @@ class BoundedAudioFrameQueue(capacity: Int) {
         return true
     }
 
+    fun pollNow(): AudioFrame? = queue.poll()
+
     fun poll(timeoutMs: Long): AudioFrame? = queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
 
     fun clear() = queue.clear()

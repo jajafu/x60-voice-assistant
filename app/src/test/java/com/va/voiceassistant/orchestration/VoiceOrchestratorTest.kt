@@ -539,6 +539,52 @@ class VoiceOrchestratorTest {
         } finally { dispose(f) }
     }
 
+    @Test fun `cancelling during transcript correction does not block command loop`() = runTest {
+        val gate = CompletableDeferred<CorrectedTranscript?>()
+        val f = Fixture(
+            backgroundScope,
+            text = "長根醫院在哪裡",
+            corrector = object : TranscriptCorrector {
+                override suspend fun correct(transcript: String, requestId: String) = gate.await()
+            },
+        )
+        try {
+            startListening(f)
+            f.utterance()
+            runCurrent()
+            assertEquals(VoiceState.ROUTING, f.voice.state.value)
+
+            f.voice.cancelSession()
+            runCurrent()
+            assertEquals(VoiceState.IDLE_KWS, f.voice.state.value)
+            assertTrue(f.provider.requests.isEmpty())
+        } finally { dispose(f) }
+    }
+
+    @Test fun `disabling barge-in skips microphone restart while speaking and balances focus sessions`() = runTest {
+        val f = Fixture(
+            backgroundScope,
+            chunks = flowOf(LlmChunk("第一句。"), LlmChunk("第二句。")),
+            bargeInEnabled = false,
+        )
+        f.output.speakGate = CompletableDeferred()
+        try {
+            startListening(f)
+            f.utterance()
+            runCurrent()
+            assertEquals(VoiceState.SPEAKING, f.voice.state.value)
+            assertFalse("關閉插話監聽時朗讀期間不應重啟麥克風", f.audio.running)
+            assertEquals(1, f.output.sessionStarts)
+            assertEquals(0, f.output.sessionEnds)
+
+            f.output.speakGate!!.complete(Unit)
+            runCurrent()
+            assertEquals(listOf("第一句。", "第二句。"), f.output.spoken)
+            assertEquals(1, f.output.sessionStarts)
+            assertEquals(1, f.output.sessionEnds)
+        } finally { dispose(f) }
+    }
+
     @Test fun `close waits for non cancellable native decode without blocking caller`() = runBlocking {
         verifyDecodeShutdown(cancelParent = false)
     }
@@ -696,6 +742,7 @@ class VoiceOrchestratorTest {
         followUpSeconds: Int = 0,
         corrector: TranscriptCorrector? = null,
         customAsr: SpeechRecognizerEngine? = null,
+        bargeInEnabled: Boolean = true,
     ) {
         val audio = FakeAudio()
         val output = FakeOutput()
@@ -730,6 +777,7 @@ class VoiceOrchestratorTest {
                 baseUrl = "https://example.invalid",
                 model = "test",
                 followUpSeconds = followUpSeconds,
+                bargeInEnabled = bargeInEnabled,
             ),
             llm = provider,
             musicExecutor = music,
@@ -846,10 +894,14 @@ class VoiceOrchestratorTest {
     private class FakeOutput : SpeechOutputEngine {
         val spoken = mutableListOf<String>()
         var stops = 0
+        var sessionStarts = 0
+        var sessionEnds = 0
         var onSpeak: () -> Unit = {}
         /** 讓 speak 停在朗讀中，用來觀察音樂恢復與 TTS 停止的先後。 */
         var speakGate: CompletableDeferred<Unit>? = null
         override suspend fun initialize() = TtsStatus(true)
+        override fun beginSpeakingSession() { sessionStarts++ }
+        override fun endSpeakingSession() { sessionEnds++ }
         override suspend fun speak(text: String) {
             spoken += text
             onSpeak()

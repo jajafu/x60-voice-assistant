@@ -28,27 +28,39 @@ class SherpaVadEngine(
             debug = false,
         ),
     )
-    private val pending = ArrayDeque<Short>()
+
+    /** 固定大小原始型別視窗緩衝區，避免舊版 ArrayDeque<Short> 每秒 16,000 次裝箱與重複配置 FloatArray。 */
+    private val windowBuffer = FloatArray(WINDOW_SAMPLES)
+    private var bufferedCount = 0
     private var lastObservation = VadObservation(false, null)
 
     override fun reset() {
-        pending.clear()
+        bufferedCount = 0
         vad.reset()
         lastObservation = VadObservation(false, null)
     }
 
     override fun accept(frame: AudioFrame): VadObservation {
-        frame.samples.forEach(pending::addLast)
-        while (pending.size >= WINDOW_SAMPLES) {
-            val samples = FloatArray(WINDOW_SAMPLES) { pending.removeFirst() / 32768f }
-            val probability = vad.compute(samples)
-            lastObservation = VadObservation(probability >= threshold, probability)
+        val samples = frame.samples
+        var index = 0
+        while (index < samples.size) {
+            val copyCount = minOf(WINDOW_SAMPLES - bufferedCount, samples.size - index)
+            for (i in 0 until copyCount) {
+                windowBuffer[bufferedCount + i] = samples[index + i] / 32768f
+            }
+            bufferedCount += copyCount
+            index += copyCount
+            if (bufferedCount == WINDOW_SAMPLES) {
+                val probability = vad.compute(windowBuffer)
+                lastObservation = VadObservation(probability >= threshold, probability)
+                bufferedCount = 0
+            }
         }
         return lastObservation
     }
 
     override fun close() {
-        pending.clear()
+        bufferedCount = 0
         vad.release()
     }
 

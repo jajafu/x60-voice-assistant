@@ -45,18 +45,24 @@ import com.va.voiceassistant.orchestration.VoiceState
 import com.va.voiceassistant.vad.SherpaVadEngine
 import com.va.voiceassistant.vad.SpeechEndpointConfig
 import com.va.voiceassistant.vad.SpeechEndpointDetector
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileDescriptor
 import java.io.PrintWriter
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class VoiceForegroundService : Service() {
     private val serviceJob = SupervisorJob()
@@ -67,6 +73,7 @@ class VoiceForegroundService : Service() {
     private var orchestrator: VoiceOrchestrator? = null
     private var audioCapture: AudioCaptureEngine? = null
     private var healthJob: Job? = null
+    private var stateNotificationJob: Job? = null
     private var navExecutorForService: NavigationActionExecutor? = null
 
     /** 背景導航待開啟的路線 Intent；掛在常駐通知的「開啟地圖」按鈕，回到 idle 即清除。 */
@@ -148,7 +155,12 @@ class VoiceForegroundService : Service() {
     }
 
     private suspend fun initializeResources() {
+        val createdKws = AtomicReference<SherpaWakeWordEngine?>(null)
+        val createdVad = AtomicReference<SherpaVadEngine?>(null)
+        var createdTts: SpeechOutputEngine? = null
         try {
+            // 若前一個服務實例仍在背景釋放 AudioRecord／native handle，先短暫等待其收尾，避免重啟搶麥。
+            awaitResourcesReleased()
             if (!acquireWakeLock() || !active.get()) return
             val modelManager = ModelPackManager(applicationContext)
             val settings = SettingsRepository(applicationContext).current()
@@ -160,16 +172,19 @@ class VoiceForegroundService : Service() {
             val kwsVerificationDeferred = serviceScope.async(Dispatchers.Default) { KwsModelPack.verify(assets) }
             val vadStatusDeferred = serviceScope.async(Dispatchers.Default) { modelManager.verifyVadAsset() }
             val asrProbeDeferred = serviceScope.async { SystemSpeechRecognizerSupport.probe(applicationContext) }
-            val ttsEngine: SpeechOutputEngine = AndroidTtsEngine(applicationContext, settings)
+            val ttsEngine: SpeechOutputEngine = AndroidTtsEngine(applicationContext, settings).also { createdTts = it }
             val ttsStatusDeferred = serviceScope.async { ttsEngine.initialize() }
 
             // 任一前置失敗時取消其餘並行工作並釋放 TTS，避免資源洩漏。
             suspend fun releaseParallelInit() {
-                asrProbeDeferred.cancel()
-                vadStatusDeferred.cancel()
-                kwsVerificationDeferred.cancel()
-                runCatching { ttsStatusDeferred.await() }
-                runCatching { ttsEngine.close() }
+                withContext(NonCancellable) {
+                    asrProbeDeferred.cancel()
+                    vadStatusDeferred.cancel()
+                    kwsVerificationDeferred.cancel()
+                    runCatching { ttsStatusDeferred.await() }
+                    runCatching { ttsEngine.close() }
+                    createdTts = null
+                }
             }
 
             val kwsVerification = kwsVerificationDeferred.await()
@@ -216,10 +231,49 @@ class VoiceForegroundService : Service() {
             } else {
                 null
             }
-            val ttsStatus = ttsStatusDeferred.await()
-            M1DiagnosticsRepository.setTtsStatus(ttsStatus.engine, ttsStatus.voice)
-            if (!ttsStatus.available) {
-                M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.TTS_ENGINE_MISSING, ttsStatus.message)
+            // 驗證通過後立刻並行載入 KWS 與 VAD ONNX 模型，縮短冷啟動等待。
+            val kwsEngineDeferred = serviceScope.async(Dispatchers.Default) {
+                val engine = SherpaWakeWordEngine(assets, settings.wakePhrase)
+                if (!isActive || !active.get()) {
+                    runCatching { engine.close() }
+                    throw CancellationException("Service stopped during KWS load")
+                }
+                createdKws.set(engine)
+                engine
+            }
+            val vadEngineDeferred = serviceScope.async(Dispatchers.Default) {
+                val engine = SherpaVadEngine(assets)
+                if (!isActive || !active.get()) {
+                    runCatching { engine.close() }
+                    throw CancellationException("Service stopped during VAD load")
+                }
+                createdVad.set(engine)
+                engine
+            }
+            val ttsStatus: com.va.voiceassistant.tts.TtsStatus
+            val kwsEngine: SherpaWakeWordEngine
+            val vadEngine: SherpaVadEngine
+            try {
+                ttsStatus = ttsStatusDeferred.await()
+                M1DiagnosticsRepository.setTtsStatus(ttsStatus.engine, ttsStatus.voice)
+                if (!ttsStatus.available) {
+                    M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.TTS_ENGINE_MISSING, ttsStatus.message)
+                }
+                kwsEngine = kwsEngineDeferred.await()
+                vadEngine = vadEngineDeferred.await()
+            } catch (error: Throwable) {
+                withContext(NonCancellable) {
+                    kwsEngineDeferred.cancel()
+                    vadEngineDeferred.cancel()
+                    runCatching { kwsEngineDeferred.join() }
+                    runCatching { vadEngineDeferred.join() }
+                    runCatching { createdKws.getAndSet(null)?.close() }
+                    runCatching { createdVad.getAndSet(null)?.close() }
+                    runCatching { ttsStatusDeferred.cancel() }
+                    runCatching { createdTts?.close() }
+                    createdTts = null
+                }
+                throw error
             }
             val audio = AudioCaptureEngine(
                 context = applicationContext,
@@ -228,11 +282,15 @@ class VoiceForegroundService : Service() {
                 onReadError = M1DiagnosticsRepository::onAudioError,
                 onFatalError = { code, detail -> orchestratorReference?.onAudioFailure(code, detail) },
             )
+            // 資源所有權交棒給 VoiceOrchestrator，清空區域追蹤避免重複釋放。
+            createdKws.set(null)
+            createdVad.set(null)
+            createdTts = null
             val created = VoiceOrchestrator(
                 scope = serviceScope,
                 audio = audio,
-                kws = SherpaWakeWordEngine(assets, settings.wakePhrase),
-                vad = SherpaVadEngine(assets),
+                kws = kwsEngine,
+                vad = vadEngine,
                 asr = SystemSpeechRecognizerEngine(
                     applicationContext,
                     waitForSpeechMs = settings.waitForSpeechMs,
@@ -304,11 +362,25 @@ class VoiceForegroundService : Service() {
             M1DiagnosticsRepository.setAsrModel(SystemSpeechRecognizerSupport.MODEL_ID)
             startHealthPublishing()
             created.start()
+        } catch (cancelled: CancellationException) {
+            runCatching { createdKws.getAndSet(null)?.close() }
+            runCatching { createdVad.getAndSet(null)?.close() }
+            runCatching { createdTts?.close() }
+            throw cancelled
         } catch (error: OutOfMemoryError) {
+            runCatching { createdKws.getAndSet(null)?.close() }
+            runCatching { createdVad.getAndSet(null)?.close() }
+            runCatching { createdTts?.close() }
             failAndStop(VoiceErrorCode.ASR_MODEL_OOM, error.javaClass.simpleName)
         } catch (error: SecurityException) {
+            runCatching { createdKws.getAndSet(null)?.close() }
+            runCatching { createdVad.getAndSet(null)?.close() }
+            runCatching { createdTts?.close() }
             failAndStop(VoiceErrorCode.PERMISSION_MIC_DENIED, error.javaClass.simpleName)
         } catch (error: Throwable) {
+            runCatching { createdKws.getAndSet(null)?.close() }
+            runCatching { createdVad.getAndSet(null)?.close() }
+            runCatching { createdTts?.close() }
             failAndStop(VoiceErrorCode.ASR_INIT_FAILED, error.javaClass.simpleName)
         }
     }
@@ -336,22 +408,29 @@ class VoiceForegroundService : Service() {
     }
 
     private fun startHealthPublishing() {
+        val activeOrchestrator = orchestrator
+        val notificationManager = getSystemService(NotificationManager::class.java)
+        stateNotificationJob?.cancel()
+        if (activeOrchestrator != null) {
+            stateNotificationJob = serviceScope.launch {
+                activeOrchestrator.state.collect { state ->
+                    if (!active.get() || state == VoiceState.STOPPED) return@collect
+                    if (state == VoiceState.IDLE_KWS && pendingMapIntent != null) {
+                        pendingMapIntent = null
+                    }
+                    notificationManager.notify(NOTIFICATION_ID, buildNotification(state))
+                }
+            }
+        }
+        healthJob?.cancel()
         healthJob = serviceScope.launch {
-            var lastState: VoiceState? = null
             while (isActive) {
                 delay(1_000)
-                M1DiagnosticsRepository.publish()
                 audioCapture?.frameQueue?.let {
                     M1DiagnosticsRepository.setAudioQueue(it.size(), it.highWaterMark())
                 }
-                val state = orchestrator?.state?.value ?: VoiceState.STOPPED
-                if (state != lastState) {
-                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(state))
-                    lastState = state
-                }
-                if (state == VoiceState.IDLE_KWS && pendingMapIntent != null) {
-                    pendingMapIntent = null
-                    getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, buildNotification(state))
+                if (M1DiagnosticsRepository.hasObservers()) {
+                    M1DiagnosticsRepository.publish()
                 }
                 if (audioCapture?.isStalled(SystemClock.elapsedRealtime()) == true) {
                     orchestrator?.onAudioFailure(VoiceErrorCode.AUDIO_READ_STALLED, "no-frame-over-3000ms")
@@ -392,9 +471,24 @@ class VoiceForegroundService : Service() {
             pendingMapIntent = null
             result
         }
+        stateNotificationJob?.cancel()
+        stateNotificationJob = null
         healthJob?.cancel()
         healthJob = null
-        runCatching { resources.first?.close() }
+        val closingOrchestrator = resources.first
+        if (closingOrchestrator != null) {
+            val doneSignal = CompletableDeferred<Unit>()
+            pendingCloseSignal.set(doneSignal)
+            runCatching { closingOrchestrator.close() }
+            CoroutineScope(Dispatchers.Default).launch {
+                try {
+                    runCatching { closingOrchestrator.awaitClosed() }
+                } finally {
+                    doneSignal.complete(Unit)
+                    pendingCloseSignal.compareAndSet(doneSignal, null)
+                }
+            }
+        }
         runCatching { resources.second?.let { if (it.isHeld) it.release() } }
         M1DiagnosticsRepository.setWakeLockHeld(false)
         M1DiagnosticsRepository.setStopped()
@@ -513,6 +607,14 @@ class VoiceForegroundService : Service() {
         const val ACTION_RESUME = "com.va.voiceassistant.action.RESUME_SERVICE"
         const val ACTION_CANCEL = "com.va.voiceassistant.action.CANCEL_SESSION"
         const val ACTION_SILENCE = "com.va.voiceassistant.action.SILENCE_SESSION"
+        private const val RESOURCE_RELEASE_TIMEOUT_MS = 3_000L
+        private val pendingCloseSignal = AtomicReference<CompletableDeferred<Unit>?>(null)
+
+        /** 等待前一個服務實例釋放 AudioRecord 與 native 模型，避免快速重啟時資源競態。 */
+        suspend fun awaitResourcesReleased() {
+            val signal = pendingCloseSignal.get() ?: return
+            withTimeoutOrNull(RESOURCE_RELEASE_TIMEOUT_MS) { signal.await() }
+        }
         private const val CHANNEL_ID = "voice_service_status"
         private const val NOTIFICATION_ID = 1001
         private const val REQUEST_OPEN = 10

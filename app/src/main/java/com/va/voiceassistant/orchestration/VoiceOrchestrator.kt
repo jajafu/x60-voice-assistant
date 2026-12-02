@@ -14,6 +14,7 @@ import com.va.voiceassistant.data.AssistantSettings
 import com.va.voiceassistant.llm.ChatRequest
 import com.va.voiceassistant.llm.ConversationHistory
 import com.va.voiceassistant.llm.CorrectedIntent
+import com.va.voiceassistant.llm.CorrectedTranscript
 import com.va.voiceassistant.llm.TranscriptCorrector
 import com.va.voiceassistant.llm.LlmErrorCode
 import com.va.voiceassistant.llm.LlmException
@@ -101,6 +102,7 @@ class VoiceOrchestrator(
     private var answerWakeJob: Job? = null
     private var audioSource = "—"
     private var sessionId = "—"
+    private var lastUserText = ""
     private val history = ConversationHistory(settings.contextTurns)
     private val recoveryPolicy = RecoveryPolicy()
     private var speechOutput: SpeechOutputEngine? = speechOutput
@@ -139,6 +141,7 @@ class VoiceOrchestrator(
                 Command.SpeechComplete -> handleSpeechComplete()
                 is Command.SpeechRejected -> handleSpeechRejected(command.code)
                 is Command.TranscriptReady -> handleTranscriptReady(command.result)
+                is Command.CorrectionReady -> handleCorrectionReady(command)
                 is Command.AnswerReady -> handleAnswerReady(command)
                 is Command.MusicActionReady -> handleMusicActionReady(command)
                 is Command.NavigationActionReady -> handleNavigationActionReady(command)
@@ -354,6 +357,7 @@ class VoiceOrchestrator(
             return
         }
         val userText = convertText(result.text)
+        lastUserText = userText
         M1DiagnosticsRepository.setFinalTranscript(userText, result)
         transition(VoiceState.ROUTING, TransitionReason.TRANSCRIPT_READY)
         if (ContextualCloseCommandRouter.matches(userText)) {
@@ -395,34 +399,56 @@ class VoiceOrchestrator(
             return
         }
         // Issue #24：本機全 miss 才做一次 LLM 同音校正（Typeless 兩段式）。
-        // 命中 navigate/music 就轉回既有本機 Executor；其餘用校正後文字走原 QA。
-        var effectiveText = userText
+        // 放入可取消的 stateJob，避免等待網路回應期間阻塞 processCommands() 導致取消／暫停無反應。
         val corrector = transcriptCorrector
         if (corrector != null && settings.llmCorrectionEnabled) {
-            val correction = runCatching { corrector.correct(userText, sessionId) }.getOrNull()
-            if (correction != null) {
-                when (correction.intent) {
-                    CorrectedIntent.NAVIGATE -> {
-                        val destination = correction.destination
-                        if (destination != null && navigationExecutor != null) {
-                            transition(VoiceState.EXECUTING_ACTION, TransitionReason.ROUTE_LOCAL)
-                            executeNavigation(NavigationCommand.Navigate(destination))
-                            return
-                        }
-                    }
-                    CorrectedIntent.MUSIC_SEARCH -> {
-                        val query = correction.query
-                        if (query != null && musicExecutor != null) {
-                            transition(VoiceState.EXECUTING_ACTION, TransitionReason.ROUTE_LOCAL)
-                            executeMusic(MusicCommand.SearchAndPlay(query))
-                            return
-                        }
-                    }
-                    CorrectedIntent.CHAT, CorrectedIntent.UNKNOWN -> Unit
+            val activeSessionId = sessionId
+            stateJob = launchState { emit ->
+                val correction = try {
+                    corrector.correct(userText, activeSessionId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Throwable) {
+                    null
                 }
-                if (correction.corrected.isNotBlank()) effectiveText = correction.corrected
+                if (isActive) emit(Command.CorrectionReady(userText, correction))
             }
+            return
         }
+        startLlmThinking(userText)
+    }
+
+    private suspend fun handleCorrectionReady(command: Command.CorrectionReady) {
+        if (machine.state != VoiceState.ROUTING) return
+        var effectiveText = command.originalText
+        val correction = command.correction
+        if (correction != null) {
+            when (correction.intent) {
+                CorrectedIntent.NAVIGATE -> {
+                    val destination = correction.destination
+                    if (destination != null && navigationExecutor != null) {
+                        transition(VoiceState.EXECUTING_ACTION, TransitionReason.ROUTE_LOCAL)
+                        executeNavigation(NavigationCommand.Navigate(destination))
+                        return
+                    }
+                }
+                CorrectedIntent.MUSIC_SEARCH -> {
+                    val query = correction.query
+                    if (query != null && musicExecutor != null) {
+                        transition(VoiceState.EXECUTING_ACTION, TransitionReason.ROUTE_LOCAL)
+                        executeMusic(MusicCommand.SearchAndPlay(query))
+                        return
+                    }
+                }
+                CorrectedIntent.CHAT, CorrectedIntent.UNKNOWN -> Unit
+            }
+            if (correction.corrected.isNotBlank()) effectiveText = correction.corrected
+        }
+        lastUserText = effectiveText
+        startLlmThinking(effectiveText)
+    }
+
+    private suspend fun startLlmThinking(effectiveText: String) {
         val provider = llm
         if (provider == null || settings.baseUrl.isBlank() || settings.model.isBlank()) {
             M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.LLM_CONFIG_INVALID, "session=$sessionId")
@@ -438,6 +464,7 @@ class VoiceOrchestrator(
             val holdPreview = musicExecutor != null && MusicRefusalRecoveryRouter.mightBePlaybackRequest(effectiveText)
             var spoken = false
             ttsRecoveryAttempted = false
+            var sessionHeld = false
             try {
                 val chunks = provider.streamChat(
                     ChatRequest(
@@ -455,9 +482,11 @@ class VoiceOrchestrator(
                 val speak: (suspend (String) -> Unit)? = if (holdPreview || speechOutput == null) null else { sentence ->
                     if (!spoken) {
                         spoken = true
+                        speechOutput?.beginSpeakingSession()
+                        sessionHeld = true
                         emit(Command.SpeakingStarted)
                     }
-                    speakWithRecovery(sentence)
+                    speakWithRecovery(sentence, inSpeakingSession = sessionHeld)
                 }
                 val answer = StreamingSpeechPlayer().collect(
                     chunks = chunks,
@@ -471,6 +500,8 @@ class VoiceOrchestrator(
                 throw cancelled
             } catch (error: Throwable) {
                 emit(Command.SpeechRejected(mapLlmError(error)))
+            } finally {
+                if (sessionHeld) speechOutput?.endSpeakingSession()
             }
         }
     }
@@ -533,6 +564,7 @@ class VoiceOrchestrator(
         if (machine.state != VoiceState.EXECUTING_ACTION) return
         val message = command.result.message
         M1DiagnosticsRepository.setAnswerPreview(message)
+        M1DiagnosticsRepository.recordConversationTurn(lastUserText, message)
         val output = speechOutput
         if (output == null) {
             M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.TTS_ENGINE_MISSING, "nav-action-no-output")
@@ -583,7 +615,10 @@ class VoiceOrchestrator(
 
     private suspend fun handleContextualCloseFinished(message: String?) {
         if (machine.state != VoiceState.EXECUTING_ACTION) return
-        message?.let(M1DiagnosticsRepository::setAnswerPreview)
+        message?.let {
+            M1DiagnosticsRepository.setAnswerPreview(it)
+            M1DiagnosticsRepository.recordConversationTurn(lastUserText, it)
+        }
         returnToIdle(TransitionReason.USER_CANCEL)
     }
 
@@ -626,6 +661,7 @@ class VoiceOrchestrator(
         }
         history.add(command.userText, command.answer)
         M1DiagnosticsRepository.setLlmResult(command.answer, 200, command.firstTokenMs, command.totalMs)
+        M1DiagnosticsRepository.recordConversationTurn(command.userText, command.answer)
         if (command.spoken) {
             handleSpeechFinished()
             return
@@ -656,6 +692,7 @@ class VoiceOrchestrator(
             original
         }
         M1DiagnosticsRepository.setAnswerPreview(message)
+        M1DiagnosticsRepository.recordConversationTurn(lastUserText, message)
         val output = speechOutput
         if (output == null) {
             M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.TTS_ENGINE_MISSING, "action-no-output")
@@ -670,6 +707,7 @@ class VoiceOrchestrator(
     private suspend fun handleReminderActionReady(result: ReminderActionResult) {
         if (machine.state != VoiceState.EXECUTING_ACTION) return
         M1DiagnosticsRepository.setAnswerPreview(result.message)
+        M1DiagnosticsRepository.recordConversationTurn(lastUserText, result.message)
         val output = speechOutput
         if (output == null) {
             M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.TTS_ENGINE_MISSING, "reminder-no-output")
@@ -685,20 +723,25 @@ class VoiceOrchestrator(
         if (speechOutput == null) return
         startAnswerWakeMonitoring()
         stateJob = launchState { emit ->
+            speechOutput?.beginSpeakingSession()
             try {
                 StreamingSpeechPlayer().collect(
-                    flowOf(text), ::speakWithRecovery, onQueue = M1DiagnosticsRepository::setTtsQueue,
+                    flowOf(text),
+                    { sentence -> speakWithRecovery(sentence, inSpeakingSession = true) },
+                    onQueue = M1DiagnosticsRepository::setTtsQueue,
                 )
                 emit(Command.SpeechFinished)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Throwable) {
                 emit(Command.SpeechRejected(VoiceErrorCode.TTS_ENGINE_DIED))
+            } finally {
+                speechOutput?.endSpeakingSession()
             }
         }
     }
 
-    private suspend fun speakWithRecovery(sentence: String) {
+    private suspend fun speakWithRecovery(sentence: String, inSpeakingSession: Boolean = false) {
         try {
             requireNotNull(speechOutput).speak(sentence)
         } catch (cancelled: CancellationException) {
@@ -710,6 +753,7 @@ class VoiceOrchestrator(
             speechOutput?.close()
             val replacement = factory() ?: throw TtsException("TTS 無法恢復", error)
             speechOutput = replacement
+            if (inSpeakingSession) replacement.beginSpeakingSession()
             try {
                 replacement.speak(sentence)
             } catch (cancelled: CancellationException) {
@@ -903,6 +947,7 @@ class VoiceOrchestrator(
     }
 
     private fun startAnswerWakeMonitoring() {
+        if (!settings.bargeInEnabled) return
         if (answerWakeJob?.isActive == true) return
         if (!audio.isRunning()) {
             try {
@@ -1005,6 +1050,7 @@ class VoiceOrchestrator(
         data object SpeechComplete : Command
         data class SpeechRejected(val code: VoiceErrorCode) : Command
         data class TranscriptReady(val result: AsrResult) : Command
+        data class CorrectionReady(val originalText: String, val correction: CorrectedTranscript?) : Command
         data class AnswerReady(
             val userText: String,
             val answer: String,

@@ -31,6 +31,7 @@ data class AssistantSettings(
     val ttsVolume: Float = DEFAULT_TTS_VOLUME,
     val speechRate: Float = 1.0f,
     val pitch: Float = 1.0f,
+    val bargeInEnabled: Boolean = DEFAULT_BARGE_IN_ENABLED,
     val themeMode: String = THEME_MODE_SYSTEM,
     val connectionVerified: Boolean = false,
     val scheduleEnabled: Boolean = false,
@@ -95,10 +96,12 @@ data class AssistantSettings(
         const val DEFAULT_LLM_CORRECTION_ENABLED = true
 
         /**
-         * TTS 輸出的增益。系統 TTS 套用到 TextToSpeech.Engine.KEY_PARAM_VOLUME。
-         * 1.0 是引擎預設值，超過 1.0 可能破音，因此預設維持 1.0 以維持既有行為。
+         * TTS 輸出的增益（0.0–2.0）。透過 AudioTrack + LoudnessEnhancer／軟體軟限幅實現，
+         * 1.0 為原始電平，超過 1.0 會實際放大響度並做平滑防破音。
          */
         const val DEFAULT_TTS_VOLUME = 1.0f
+        /** 朗讀或思考期間是否持續以 KWS 監聽插話喚醒詞；預設開啟以維持既有行為。 */
+        const val DEFAULT_BARGE_IN_ENABLED = true
         const val MAX_TTS_IDENTIFIER_LENGTH = 200
 
         /**

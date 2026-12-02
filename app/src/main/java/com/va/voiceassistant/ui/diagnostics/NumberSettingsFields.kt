@@ -141,8 +141,8 @@ class NumberSettingsFields(initial: AssistantSettings) {
         readTimeoutSeconds = readTimeoutSeconds.intValue() ?: settings.readTimeoutSeconds,
         contextTurns = contextTurns.intValue() ?: settings.contextTurns,
         waitForSpeechMs = waitForSpeechSeconds.milliseconds() ?: settings.waitForSpeechMs,
-        minSpeechMs = minSpeechMs.milliseconds() ?: settings.minSpeechMs,
-        trailingSilenceMs = trailingSilenceMs.milliseconds() ?: settings.trailingSilenceMs,
+        minSpeechMs = settings.minSpeechMs,
+        trailingSilenceMs = settings.trailingSilenceMs,
         maxUtteranceMs = maxUtteranceSeconds.milliseconds() ?: settings.maxUtteranceMs,
         followUpSeconds = followUpSeconds.intValue() ?: settings.followUpSeconds,
     )
@@ -165,6 +165,7 @@ class NumberSettingsFields(initial: AssistantSettings) {
     /** 使用者尚未改動任何數字欄位；此時外部設定更新才可以覆蓋畫面。 */
     internal fun isPristine(saved: AssistantSettings): Boolean = texts() == NumberSettingsFields(saved).texts()
 
+    // 僅納入設定頁實際顯示的欄位，避免已下架的系統 ASR 舊欄位阻擋儲存。
     private fun states(): List<NumberFieldState> = listOf(
         temperature,
         maxOutputTokens,
@@ -172,8 +173,6 @@ class NumberSettingsFields(initial: AssistantSettings) {
         readTimeoutSeconds,
         contextTurns,
         waitForSpeechSeconds,
-        minSpeechMs,
-        trailingSilenceMs,
         maxUtteranceSeconds,
         followUpSeconds,
     )
@@ -213,5 +212,7 @@ private fun formatDecimal(value: Double): String =
     String.format(Locale.ROOT, "%.4f", value).trimEnd('0').trimEnd('.').ifEmpty { "0" }
 
 private fun NumberFieldState.intValue(): Int? = value?.toInt()
+
+private fun NumberFieldState.longValue(): Long? = value?.toLong()
 
 private fun NumberFieldState.milliseconds(): Long? = value?.let { (it * 1_000).toLong() }
