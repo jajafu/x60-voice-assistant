@@ -143,7 +143,7 @@ class MusicCabinVoiceRepliesTest {
     }
 
     @Test fun `old app without channel prompts an update`() {
-        // 只有「完全沒有接收器」（廣播瞬間結束）才定罪成舊版。
+        // 只有「完全沒有接收器」（PackageManager 查無語音接收器）才定罪成舊版。
         assertEquals(
             "MusicCabin 太舊沒有語音控制，請更新 MusicCabin 後再試。",
             MusicCabinVoiceReplies.forCommand(
@@ -152,6 +152,78 @@ class MusicCabinVoiceRepliesTest {
                 "MusicCabin",
             ).message,
         )
+    }
+
+    @Test fun `installed receiver without extras does not blame an outdated app`() {
+        assertEquals(
+            "已送出指令給MusicCabin，但未收到回應，請確認播放狀態。",
+            MusicCabinVoiceReplies.forCommand(
+                MusicCommand.Next,
+                failed("no_result"),
+                "MusicCabin",
+            ).message,
+        )
+        assertEquals(
+            "已切換下一首。",
+            MusicCabinVoiceReplies.forCommand(
+                MusicCommand.Next,
+                ok("ok"),
+                "MusicCabin",
+            ).message,
+        )
+        assertEquals(
+            "已送出播放指令給MusicCabin。",
+            MusicCabinVoiceReplies.forCommand(
+                MusicCommand.Play,
+                ok("ok"),
+                "MusicCabin",
+            ).message,
+        )
+        assertEquals(
+            "已送出播放指令給MusicCabin。",
+            MusicCabinVoiceReplies.forCommand(
+                MusicCommand.SearchAndPlay("晴天"),
+                ok("ok"),
+                "MusicCabin",
+            ).message,
+        )
+        assertEquals(
+            "已送出播放指令給MusicCabin。",
+            MusicCabinVoiceReplies.forCommand(
+                MusicCommand.PlayArtist("周杰倫"),
+                ok("ok"),
+                "MusicCabin",
+            ).message,
+        )
+        assertEquals(
+            "已送出播放指令給MusicCabin。",
+            MusicCabinVoiceReplies.forCommand(
+                MusicCommand.PlayFavorites,
+                ok("ok"),
+                "MusicCabin",
+            ).message,
+        )
+
+        val okMissingExtras = OrderedBroadcastVoiceControlSender.resolveMissingExtrasResult(
+            resultCode = android.app.Activity.RESULT_OK,
+            hasReceiver = false,
+        )
+        assertTrue(okMissingExtras.ok)
+        assertEquals("ok", okMissingExtras.status)
+
+        val noResultMissingExtras = OrderedBroadcastVoiceControlSender.resolveMissingExtrasResult(
+            resultCode = android.app.Activity.RESULT_CANCELED,
+            hasReceiver = true,
+        )
+        assertFalse(noResultMissingExtras.ok)
+        assertEquals("no_result", noResultMissingExtras.status)
+
+        val noReceiverMissingExtras = OrderedBroadcastVoiceControlSender.resolveMissingExtrasResult(
+            resultCode = android.app.Activity.RESULT_CANCELED,
+            hasReceiver = false,
+        )
+        assertFalse(noReceiverMissingExtras.ok)
+        assertEquals("no_receiver", noReceiverMissingExtras.status)
     }
 
     @Test fun `timeout asks to retry instead of blaming an outdated app`() {

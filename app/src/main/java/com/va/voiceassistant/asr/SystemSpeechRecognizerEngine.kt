@@ -34,6 +34,8 @@ class SystemSpeechRecognizerEngine(
     private val maxUtteranceMs: Long,
     /** 探測確認支援、由支援清單挑出的中文語言標籤（如 zh-TW／zh-CN）。 */
     private val language: String,
+    /** 系統語音服務真正準備好收音（`onReadyForSpeech`）時的單次通知，用來播放開始聆聽提示音。 */
+    private val onReadyForSpeech: () -> Unit = {},
     private val clock: MonotonicClock = AndroidMonotonicClock,
     private val mainHandler: Handler = Handler(Looper.getMainLooper()),
 ) : SpeechRecognizerEngine {
@@ -48,9 +50,14 @@ class SystemSpeechRecognizerEngine(
 
     /** 當前整句等待；在 worker 執行緒建立，回呼在主執行緒交付一次。 */
     @Volatile private var episode: Episode? = null
+    @Volatile private var playReadyCueForNextSession = true
 
     /** 只在主執行緒存取；`SpeechRecognizer` 的建立與 destroy 都必須在主執行緒。 */
     private var recognizer: SpeechRecognizer? = null
+
+    override fun setPlayReadyCue(enabled: Boolean) {
+        playReadyCueForNextSession = enabled
+    }
 
     override fun beginSession() {
         synchronized(lock) { episode = null }
@@ -61,7 +68,9 @@ class SystemSpeechRecognizerEngine(
 
     override fun finish(): AsrResult {
         val startedMs = clock.elapsedRealtimeMs()
-        val current = synchronized(lock) { Episode().also { episode = it } }
+        val current = synchronized(lock) {
+            Episode(playReadyCue = playReadyCueForNextSession).also { episode = it }
+        }
         if (!startOnMainThread(current)) {
             throw IllegalStateException(current.pendingError ?: "system-asr-error:start-failed")
         }
@@ -197,7 +206,12 @@ class SystemSpeechRecognizerEngine(
             episode?.takeIf { it === current }?.let { it.speechStartMs = clock.elapsedRealtimeMs() }
         }
         override fun onReadyForSpeech(params: Bundle?) {
-            episode?.takeIf { it === current }?.let { it.readyMs = clock.elapsedRealtimeMs() }
+            episode?.takeIf { it === current }?.let {
+                it.readyMs = clock.elapsedRealtimeMs()
+                if (it.playReadyCue && it.readyCuePlayed.compareAndSet(false, true)) {
+                    runCatching { onReadyForSpeech() }
+                }
+            }
         }
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -210,12 +224,13 @@ class SystemSpeechRecognizerEngine(
      * 一次整句等待的結果信箱：主執行緒交付一次，worker 執行緒阻塞讀取。
      * ready／開口綁定本 Episode，舊 recognizer 的 callback 進不了新一輪的 timeout 計算。
      */
-    private class Episode {
+    private class Episode(val playReadyCue: Boolean = true) {
         val latch = CountDownLatch(1)
 
         /** watchdog 預算錨點：ready 與開口的主執行緒時間戳（-1 表示尚未發生）。 */
         @Volatile var readyMs = -1L
         @Volatile var speechStartMs = -1L
+        val readyCuePlayed = AtomicBoolean(false)
         @Volatile var text: String? = null
             private set
         @Volatile var pendingError: String? = null

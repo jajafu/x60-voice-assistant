@@ -349,5 +349,5 @@ object M1DiagnosticsRepository {
     }
 
     private const val MAX_VISIBLE_TRANSCRIPT = 2_000
-    private const val MAX_RECENT_TURNS = 12
+    private const val MAX_RECENT_TURNS = 10
 }

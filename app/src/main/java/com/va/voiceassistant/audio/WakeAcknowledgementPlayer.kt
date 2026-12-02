@@ -14,33 +14,60 @@ import java.util.concurrent.Executors
 class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
     private val audioManager = context.applicationContext.getSystemService(AudioManager::class.java)
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
-        if (change <= AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) synchronized(toneLock) { toneGenerator?.stopTone() }
+        if (change <= AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            synchronized(toneLock) {
+                ackToneGenerator?.stopTone()
+                cueToneGenerator?.stopTone()
+            }
+        }
     }
     private var focusRequest: AudioFocusRequest? = null
 
     @Volatile
     private var released = false
-    private val toneLock = Any()
 
-    // 僅在 TTS 不可用而需要退回提示音時才建立 ToneGenerator 與執行緒，避免平常閒置佔用資源。
+    // 分離執行緒提交鎖與 ToneGenerator 鎖，避免主執行緒（onReadyForSpeech）等待背景 Binder IPC。
+    private val executorLock = Any()
+    private val toneLock = Any()
     private var executor: ExecutorService? = null
-    private var toneGenerator: ToneGenerator? = null
+    private var ackToneGenerator: ToneGenerator? = null
+    private var cueToneGenerator: ToneGenerator? = null
 
     fun play() {
-        synchronized(toneLock) {
+        enqueueTone(isListeningCue = false)
+    }
+
+    /**
+     * 系統語音辨識真正就緒（`onReadyForSpeech`）時播放短促輕柔提示音，提醒使用者現在即可開口，
+     * 避免說完「我在」後立刻開口卻因辨識服務仍在冷啟動而漏掉開頭字詞。不搶佔 AudioFocus。
+     */
+    fun playListeningReadyCue() {
+        enqueueTone(isListeningCue = true)
+    }
+
+    private fun enqueueTone(isListeningCue: Boolean) {
+        val worker = synchronized(executorLock) {
             if (released) return
-            val worker = executor ?: Executors.newSingleThreadExecutor { runnable ->
+            executor ?: Executors.newSingleThreadExecutor { runnable ->
                 Thread(runnable, "voiceassistant-wake-ack")
             }.also { executor = it }
-            runCatching {
-                worker.execute {
-                    synchronized(toneLock) {
-                        if (released) return@execute
-                        val generator = toneGenerator
-                            ?: runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, TONE_VOLUME_PERCENT) }
+        }
+        runCatching {
+            worker.execute {
+                synchronized(toneLock) {
+                    if (released) return@execute
+                    if (isListeningCue) {
+                        val generator = cueToneGenerator
+                            ?: runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, LISTENING_CUE_VOLUME_PERCENT) }
                                 .getOrNull()
-                                ?.also { toneGenerator = it }
-                        generator?.startTone(ToneGenerator.TONE_PROP_ACK, TONE_DURATION_MS)
+                                ?.also { cueToneGenerator = it }
+                        generator?.startTone(ToneGenerator.TONE_PROP_BEEP, LISTENING_CUE_DURATION_MS)
+                    } else {
+                        val generator = ackToneGenerator
+                            ?: runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, ACK_TONE_VOLUME_PERCENT) }
+                                .getOrNull()
+                                ?.also { ackToneGenerator = it }
+                        generator?.startTone(ToneGenerator.TONE_PROP_ACK, ACK_TONE_DURATION_MS)
                     }
                 }
             }
@@ -61,7 +88,7 @@ class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
         requestFocus()
         try {
             play()
-            delay(TONE_DURATION_MS.toLong() + 30L)
+            delay(ACK_TONE_DURATION_MS.toLong() + 30L)
         } finally {
             abandonFocus()
         }
@@ -69,11 +96,15 @@ class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
 
     override fun release() {
         released = true
-        synchronized(toneLock) {
+        synchronized(executorLock) {
             executor?.shutdownNow()
             executor = null
-            runCatching { toneGenerator?.release() }
-            toneGenerator = null
+        }
+        synchronized(toneLock) {
+            runCatching { ackToneGenerator?.release() }
+            ackToneGenerator = null
+            runCatching { cueToneGenerator?.release() }
+            cueToneGenerator = null
         }
         abandonFocus()
     }
@@ -98,7 +129,9 @@ class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
     }
 
     companion object {
-        private const val TONE_VOLUME_PERCENT = 100
-        private const val TONE_DURATION_MS = 200
+        private const val ACK_TONE_VOLUME_PERCENT = 100
+        private const val ACK_TONE_DURATION_MS = 200
+        private const val LISTENING_CUE_VOLUME_PERCENT = 60
+        private const val LISTENING_CUE_DURATION_MS = 80
     }
 }

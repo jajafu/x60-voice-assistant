@@ -286,6 +286,7 @@ class VoiceForegroundService : Service() {
             createdKws.set(null)
             createdVad.set(null)
             createdTts = null
+            val ackPlayer = WakeAcknowledgementPlayer(applicationContext)
             val created = VoiceOrchestrator(
                 scope = serviceScope,
                 audio = audio,
@@ -296,8 +297,9 @@ class VoiceForegroundService : Service() {
                     waitForSpeechMs = settings.waitForSpeechMs,
                     maxUtteranceMs = settings.maxUtteranceMs,
                     language = systemAsrLanguage,
+                    onReadyForSpeech = ackPlayer::playListeningReadyCue,
                 ),
-                acknowledgementPlayer = WakeAcknowledgementPlayer(applicationContext),
+                acknowledgementPlayer = ackPlayer,
                 convertText = TraditionalChineseConverter()::convert,
                 settings = settings,
                 llm = llmProvider,

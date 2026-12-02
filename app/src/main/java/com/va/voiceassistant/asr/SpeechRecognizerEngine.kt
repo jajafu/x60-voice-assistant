@@ -12,6 +12,8 @@ interface SpeechRecognizerEngine : AutoCloseable {
     val takesOverMicrophone: Boolean get() = false
 
     fun beginSession()
+    /** 控制本輪聆聽就緒時是否播放提示音（Follow Up 使用者已開口時應抑制，避免疊音）。 */
+    fun setPlayReadyCue(enabled: Boolean) = Unit
     fun accept(frame: AudioFrame): String?
     fun finish(): AsrResult
     /** Cancels only an in-flight blocking request, without interrupting native decode. */

@@ -37,6 +37,9 @@
         <intent>
             <action android:name="android.media.browse.MediaBrowserService" />
         </intent>
+        <intent>
+            <action android:name="com.metrolist.music.action.VOICE_CONTROL" />
+        </intent>
         <!-- SpeechRecognizer.isRecognitionAvailable／createSpeechRecognizer 在 Android 11+ 需要此服務宣告才看得見系統語音辨識（Issue #38）。 -->
         <intent>
             <action android:name="android.speech.RecognitionService" />

@@ -269,6 +269,7 @@ class VoiceOrchestrator(
         val takeover = asr.takesOverMicrophone
         runCatching {
             vad.reset()
+            asr.setPlayReadyCue(firstFrame == null)
             asr.beginSession()
             M1DiagnosticsRepository.setAsrModel(asr.modelId)
             if (takeover) {

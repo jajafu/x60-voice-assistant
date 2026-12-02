@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -114,6 +116,9 @@ class OrderedBroadcastVoiceControlSender(
             suspendCancellableCoroutine { continuation ->
                 val intent = Intent(MusicCabinVoiceControl.ACTION).apply {
                     setPackage(packageName)
+                    // 補上 FLAG_INCLUDE_STOPPED_PACKAGES 讓未曾啟動或已停止的 MusicCabin 仍可收到廣播；
+                    // FLAG_RECEIVER_FOREGROUND 提升廣播派送優先權，減少系統背景佇列造成的延遲或無回傳。
+                    addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES or Intent.FLAG_RECEIVER_FOREGROUND)
                     putExtra(MusicCabinVoiceControl.EXTRA_COMMAND, command)
                     if (query != null) putExtra(MusicCabinVoiceControl.EXTRA_QUERY, query)
                 }
@@ -124,13 +129,9 @@ class OrderedBroadcastVoiceControlSender(
 
                     private fun parseResult(extras: Bundle?): VoiceControlResult {
                         if (extras == null) {
-                            return VoiceControlResult(
-                                ok = resultCode == Activity.RESULT_OK,
-                                status = "no_receiver",
-                                title = null,
-                                artist = null,
-                                mode = null,
-                                message = "",
+                            return resolveMissingExtrasResult(
+                                resultCode = resultCode,
+                                hasReceiver = hasVoiceControlReceiver(),
                             )
                         }
                         return VoiceControlResult(
@@ -166,6 +167,49 @@ class OrderedBroadcastVoiceControlSender(
             message = "",
         )
     }
+
+    private fun hasVoiceControlReceiver(): Boolean {
+        val probe = Intent(MusicCabinVoiceControl.ACTION).setPackage(packageName)
+        val receivers = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.packageManager.queryBroadcastReceivers(
+                    probe,
+                    PackageManager.ResolveInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.packageManager.queryBroadcastReceivers(probe, 0)
+            }
+        }.getOrNull()
+        return receivers?.any { it.activityInfo?.exported != false } == true
+    }
+
+    companion object {
+        /** 純邏輯解析：有序廣播未帶 extras 時，依 resultCode 與是否宣告接收器判定結果。 */
+        internal fun resolveMissingExtrasResult(
+            resultCode: Int,
+            hasReceiver: Boolean,
+        ): VoiceControlResult {
+            if (resultCode == Activity.RESULT_OK) {
+                return VoiceControlResult(
+                    ok = true,
+                    status = "ok",
+                    title = null,
+                    artist = null,
+                    mode = null,
+                    message = "",
+                )
+            }
+            return VoiceControlResult(
+                ok = false,
+                status = if (hasReceiver) "no_result" else "no_receiver",
+                title = null,
+                artist = null,
+                mode = null,
+                message = "",
+            )
+        }
+    }
 }
 
 /**
@@ -179,8 +223,13 @@ object MusicCabinVoiceReplies {
         if (!result.ok) return failure(command, result, appName)
         return when (command) {
             is MusicCommand.SearchAndPlay -> {
-                if (result.title == null) speakNow(result, appName)
-                else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
+                if (result.title == null) {
+                    if (result.status == "ok" && result.message.isBlank()) {
+                        MusicActionResult("已送出播放指令給$appName。")
+                    } else {
+                        speakNow(result, appName)
+                    }
+                } else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
             }
             is MusicCommand.PlayArtist -> {
                 // 沒對上歌手但有播歌：有說明就念說明，沒有才自己組一句，不假裝播對也不說沒在播。
@@ -190,11 +239,18 @@ object MusicCabinVoiceReplies {
                     MusicActionResult(
                         "沒找到${command.artist}的歌，播放最相近的${trackName(result.title, result.artist)}。",
                     )
+                } else if (result.title == null && result.status == "ok" && result.message.isBlank()) {
+                    MusicActionResult("已送出播放指令給$appName。")
                 } else speakNow(result, appName)
             }
             MusicCommand.PlayFavorites -> {
-                if (result.title == null) speakNow(result, appName)
-                else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
+                if (result.title == null) {
+                    if (result.status == "ok" && result.message.isBlank()) {
+                        MusicActionResult("已送出播放指令給$appName。")
+                    } else {
+                        speakNow(result, appName)
+                    }
+                } else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
             }
             MusicCommand.Play -> {
                 if (result.status == "played") {
@@ -203,12 +259,21 @@ object MusicCabinVoiceReplies {
                     else MusicReplyFormatter.confirmedPlayback(
                         MusicCommand.PlayFavorites, result.title, result.artist,
                     )
+                } else if (result.status == "ok" && result.title == null && result.message.isBlank()) {
+                    MusicActionResult("已送出播放指令給$appName。")
                 } else if (result.title == null) speakNow(result, appName)
                 else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
             }
             MusicCommand.Next, MusicCommand.Previous -> {
-                if (result.title == null) speakNow(result, appName)
-                else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
+                if (result.title == null) {
+                    if (result.status == "ok" && result.message.isBlank()) {
+                        MusicActionResult(if (command == MusicCommand.Next) "已切換下一首。" else "已切換上一首。")
+                    } else {
+                        speakNow(result, appName)
+                    }
+                } else {
+                    MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
+                }
             }
             MusicCommand.Pause ->
                 MusicActionResult("好的，已暫停音樂。")
@@ -233,10 +298,15 @@ object MusicCabinVoiceReplies {
     }
 
     private fun failure(command: MusicCommand, result: VoiceControlResult, appName: String): MusicActionResult {
-        // 對方完全沒有語音通道的接收器：廣播立刻結束、瞬間回來，才真的是舊版，提示更新
+        // 對方套件未宣告語音通道接收器（PackageManager 查無 exported receiver），才提示更新
         // （Issue #29 不走回舊連線）。
         if (result.status == "no_receiver") {
             return MusicActionResult("$appName 太舊沒有語音控制，請更新 $appName 後再試。")
+        }
+        // 新版 MusicCabin 有語音接收器且可能已觸發動作，只是廣播回傳未附 extras 或中途被系統中止，
+        // 不能誤報「太舊沒有語音控制」。
+        if (result.status == "no_result") {
+            return MusicActionResult("已送出指令給$appName，但未收到回應，請確認播放狀態。")
         }
         // 有通道但等不到回覆：多半是對方程序剛被廣播喚起（冷啟動）或處理較久，
         // 送出的動作往往仍會完成，不能定罪成舊版（1.0.14 修正逾時誤判，見 testing.md）。

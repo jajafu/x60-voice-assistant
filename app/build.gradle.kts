@@ -15,8 +15,8 @@ android {
         applicationId = "com.va.voiceassistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "1.1.1"
+        versionCode = 54
+        versionName = "1.1.2"
 
         ndk {
             abiFilters += "arm64-v8a"

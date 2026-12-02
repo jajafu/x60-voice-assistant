@@ -64,7 +64,7 @@ class MusicCabinController(
     private val appContext = context.applicationContext
     private val appLauncher = MusicAppLauncher(appContext, musicPackageName, musicAppName)
     private val tvForegroundLauncher: MusicCabinForegroundLauncher =
-        foregroundLauncher ?: MusicCabinForegroundLauncher(appContext, musicPackageName)
+        foregroundLauncher ?: MusicCabinForegroundLauncher(appContext, musicPackageName, isTv = isTv)
     private val audioManager = appContext.getSystemService(AudioManager::class.java)
     private val voiceControl: VoiceControlSender by lazy {
         voiceSender ?: OrderedBroadcastVoiceControlSender(appContext, musicPackageName)
@@ -79,6 +79,10 @@ class MusicCabinController(
 
     /** 經 fallback 暫停的實際播放 session；resume 只對同一台做，避免誤開別的播放器。 */
     private var fallbackSession: MediaController? = null
+
+    /** 最近一次成功透過語音通道暫停 MusicCabin 的時間，用來區分熱機與冷啟動。 */
+    @Volatile
+    private var lastWarmVoiceResponseAtMs: Long = 0L
 
     override suspend fun pauseForVoice(): Boolean = withContext(Dispatchers.Main.immediate) {
         // 已持有 fallback 暫停時（例如 TTS 結束進 Follow Up 再次呼叫），保留引用並直接回 false。
@@ -448,11 +452,45 @@ class MusicCabinController(
             tvForegroundLauncher.bringToForeground()
         }
         val (voiceCommand, query) = MusicCabinVoiceControl.requestFor(command)
-        val result = sendVoiceCommand(
+        val wasActiveOrWarm = audioManager?.isMusicActive == true ||
+            (lastWarmVoiceResponseAtMs > 0L && SystemClock.elapsedRealtime() - lastWarmVoiceResponseAtMs <= WARM_SESSION_WINDOW_MS)
+        // 手機上若未在播且非剛才暫停的熱機狀態，純本機起播（Play / PlayFavorites）先以 4 秒探測背景通道；
+        // 需網路搜尋的點歌／歌手維持標準 10 秒，避免慢速搜尋被提早判逾時而重送。
+        val useFastColdProbe = !isTv && !wasActiveOrWarm && TvMusicLaunchPolicy.supportsFastColdProbe(command)
+        var result = sendVoiceCommand(
             voiceCommand,
             query,
+            timeoutMs = if (useFastColdProbe) PHONE_COLD_PROBE_TIMEOUT_MS else null,
             retryOnTimeout = MusicCabinVoiceControl.isRetryableAfterTimeout(command),
         ) ?: return MusicActionResult("音樂操作失敗，請再試一次。")
+
+        if (TvMusicLaunchPolicy.shouldRetryAfterForegroundLaunch(isTv, command, result, wasActiveOrWarm)) {
+            // 首次送出的廣播可能已默默觸發播放（特別是 no_result / timeout），先複查音訊避免重複播放。
+            if (audioManager?.isMusicActive == true) {
+                return MusicActionResult("已送出播放指令給$musicAppName。")
+            }
+            if (!tvForegroundLauncher.canBringToForegroundNow()) {
+                appLauncher.openOrNotify()
+                return MusicActionResult(
+                    "$musicAppName 目前未在背景執行，請點通知開啟$musicAppName，或在設定允許顯示在其他應用程式上層以自動啟動。",
+                )
+            }
+            val launched = tvForegroundLauncher.bringToForeground()
+            if (launched) {
+                if (audioManager?.isMusicActive == true) {
+                    return MusicActionResult("已送出播放指令給$musicAppName。")
+                }
+                result = sendVoiceCommand(
+                    voiceCommand,
+                    query,
+                    timeoutMs = MusicCabinVoiceControl.SEND_TIMEOUT_MS,
+                    retryOnTimeout = false,
+                ) ?: result
+            } else {
+                appLauncher.openOrNotify()
+                return MusicActionResult("無法自動開啟$musicAppName，請手動開啟後再試。")
+            }
+        }
         return MusicCabinVoiceReplies.forCommand(command, result, musicAppName)
     }
 
@@ -481,6 +519,9 @@ class MusicCabinController(
         val started = SystemClock.elapsedRealtime()
         return try {
             val result = voiceControl.send(voiceCommand, query, timeoutMs)
+            if (result.ok || (result.status != "timeout" && result.status != "no_result" && result.status != "no_receiver")) {
+                lastWarmVoiceResponseAtMs = SystemClock.elapsedRealtime()
+            }
             M1DiagnosticsRepository.recordMusicVoiceControl(
                 voiceCommand,
                 result.status,
@@ -932,6 +973,8 @@ class MusicCabinController(
         private const val CONNECTION_AND_ACTION_TIMEOUT_MS = 30_000L
         private const val APP_LAUNCH_RETRY_DELAY_MS = 1_500L
         private const val VOICE_CONTROL_TIMEOUT_MS = 2_000L
+        private const val PHONE_COLD_PROBE_TIMEOUT_MS = 4_000L
+        private const val WARM_SESSION_WINDOW_MS = 20_000L
         private const val VOICE_PAUSE_TIMEOUT_MS = 4_000L
         private const val VOICE_RESUME_TIMEOUT_MS = 6_000L
         private const val VOICE_STOP_TIMEOUT_MS = 6_000L
