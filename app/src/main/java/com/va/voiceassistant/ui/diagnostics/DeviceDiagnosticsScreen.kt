@@ -68,6 +68,8 @@ fun DeviceDiagnosticsScreen(
     onOpenExactAlarmSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenSystemTtsSettings: () -> Unit,
+    onOpenAgnesConsole: () -> Unit,
+    onApplyAgnesPreset: () -> Unit,
     onRefresh: () -> Unit,
     onSaveSettings: (AssistantSettings, String, Boolean) -> Unit,
     onTestConnection: (AssistantSettings, String) -> Unit,
@@ -117,11 +119,11 @@ fun DeviceDiagnosticsScreen(
     val context = LocalContext.current
     val isTv = remember(context) { DeviceUiMode.isTv(context) }
     var section by rememberSaveable { mutableStateOf(AppSection.VOICE) }
-    var showDiagnostics by rememberSaveable { mutableStateOf(false) }
+    var settingsSubPage by rememberSaveable { mutableStateOf(SettingsSubPage.MAIN) }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    BackHandler(enabled = section == AppSection.SETTINGS && showDiagnostics) {
-        showDiagnostics = false
+    BackHandler(enabled = section == AppSection.SETTINGS && settingsSubPage != SettingsSubPage.MAIN) {
+        settingsSubPage = SettingsSubPage.MAIN
     }
 
     LaunchedEffect(feedbackMessage?.id) {
@@ -175,14 +177,14 @@ fun DeviceDiagnosticsScreen(
                     onOpenExactAlarmSettings = onOpenExactAlarmSettings,
                 )
 
-                AppSection.SETTINGS -> if (showDiagnostics) {
-                    DiagnosticsPage(
+                AppSection.SETTINGS -> when (settingsSubPage) {
+                    SettingsSubPage.DIAGNOSTICS -> DiagnosticsPage(
                         modifier = constrained,
                         device = diagnostics,
                         runtime = m1Diagnostics,
                         serviceRunning = serviceRunning,
                         settings = assistantSettings,
-                        onBack = { showDiagnostics = false },
+                        onBack = { settingsSubPage = SettingsSubPage.MAIN },
                         onOpenAppSettings = onOpenAppSettings,
                         onOpenExactAlarmSettings = onOpenExactAlarmSettings,
                         onOpenBatterySettings = onOpenBatterySettings,
@@ -190,8 +192,19 @@ fun DeviceDiagnosticsScreen(
                         onExportDiagnostics = onExportDiagnostics,
                         onClearPrivateData = onClearPrivateData,
                     )
-                } else {
-                    SettingsPage(
+
+                    SettingsSubPage.AGNES_GUIDE -> AgnesApiGuidePage(
+                        modifier = constrained,
+                        onBack = { settingsSubPage = SettingsSubPage.MAIN },
+                        onOpenAgnesConsole = onOpenAgnesConsole,
+                        onApplyAgnesPreset = {
+                            onApplyAgnesPreset()
+                            settingsSubPage = SettingsSubPage.MAIN
+                        },
+                        onCopiedMessage = onShowFeedback,
+                    )
+
+                    SettingsSubPage.MAIN -> SettingsPage(
                         modifier = constrained,
                         saved = assistantSettings,
                         settingsSyncVersion = settingsSyncVersion,
@@ -213,7 +226,9 @@ fun DeviceDiagnosticsScreen(
                         onOpenOverlaySettings = onOpenOverlaySettings,
                         musicCabinFavoriteAccessGranted = musicCabinFavoriteAccessGranted,
                         onOpenMusicCabinFavoriteAccess = onOpenMusicCabinFavoriteAccess,
-                        onOpenDiagnostics = { showDiagnostics = true },
+                        onOpenDiagnostics = { settingsSubPage = SettingsSubPage.DIAGNOSTICS },
+                        onOpenAgnesGuide = { settingsSubPage = SettingsSubPage.AGNES_GUIDE },
+                        onShowFeedback = onShowFeedback,
                         ttsEngines = ttsEngines,
                         ttsVoices = ttsVoices,
                         ttsVoicesLoading = ttsVoicesLoading,
@@ -249,7 +264,7 @@ fun DeviceDiagnosticsScreen(
                             selected = section == item,
                             onClick = {
                                 section = item
-                                showDiagnostics = false
+                                settingsSubPage = SettingsSubPage.MAIN
                             },
                             icon = { SectionIcon(item, section == item) },
                             label = { Text(item.label) },
@@ -267,7 +282,7 @@ fun DeviceDiagnosticsScreen(
                             selected = section == item,
                             onClick = {
                                 section = item
-                                showDiagnostics = false
+                                settingsSubPage = SettingsSubPage.MAIN
                             },
                             icon = { SectionIcon(item, section == item) },
                             label = { Text(item.label) },
@@ -300,4 +315,10 @@ fun DeviceDiagnosticsScreen(
             },
         )
     }
+}
+
+private enum class SettingsSubPage {
+    MAIN,
+    DIAGNOSTICS,
+    AGNES_GUIDE,
 }

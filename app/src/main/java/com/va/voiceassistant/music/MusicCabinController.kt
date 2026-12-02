@@ -43,6 +43,11 @@ private val MusicCommand.isVolumeControl: Boolean
 
 interface MusicActionExecutor {
     suspend fun execute(command: MusicCommand): MusicActionResult
+    /**
+     * 喚醒當下、尚未開始播報自身 TTS 前的同步快速檢查：
+     * 回傳 `false` 代表目前沒有外部媒體正在輸出，喚醒時不需送出暫停廣播（避免自身 USAGE_MEDIA TTS 誤觸 isMusicActive）。
+     */
+    fun hasActiveExternalMedia(): Boolean = true
     /** Returns true only when this request sent a pause to an active player. */
     suspend fun pauseForVoice(): Boolean
     /** Never starts a player that is already playing or has no paused session. */
@@ -78,11 +83,21 @@ class MusicCabinController(
         musicPackageName == DEFAULT_PACKAGE_NAME || musicPackageName.startsWith("$DEFAULT_PACKAGE_NAME.")
 
     /** 經 fallback 暫停的實際播放 session；resume 只對同一台做，避免誤開別的播放器。 */
+    @Volatile
     private var fallbackSession: MediaController? = null
 
     /** 最近一次成功透過語音通道暫停 MusicCabin 的時間，用來區分熱機與冷啟動。 */
     @Volatile
     private var lastWarmVoiceResponseAtMs: Long = 0L
+
+    override fun hasActiveExternalMedia(): Boolean {
+        fallbackSession?.let { held ->
+            if (runCatching { held.playbackState?.state }.getOrNull() == PlaybackState.STATE_PAUSED) {
+                return false
+            }
+        }
+        return audioManager?.isMusicActive != false
+    }
 
     override suspend fun pauseForVoice(): Boolean = withContext(Dispatchers.Main.immediate) {
         // 已持有 fallback 暫停時（例如 TTS 結束進 Follow Up 再次呼叫），保留引用並直接回 false。

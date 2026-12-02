@@ -11,6 +11,11 @@ interface SpeechRecognizerEngine : AutoCloseable {
      */
     val takesOverMicrophone: Boolean get() = false
 
+    /**
+     * 在真正開始聆聽前（例如播放喚醒回覆「我在」期間）預先準備辨識資源（不可提前開啟麥克風）。
+     * 預設無動作，由需要的引擎覆寫。
+     */
+    fun prepareSession() = Unit
     fun beginSession()
     /** 控制本輪聆聽就緒時是否播放提示音（Follow Up 使用者已開口時應抑制，避免疊音）。 */
     fun setPlayReadyCue(enabled: Boolean) = Unit

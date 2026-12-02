@@ -243,4 +243,72 @@ class AppUpdateCheckerTest {
         assertFalse(oldPart.exists())
         Files.walk(directory.toPath()).sorted(Comparator.reverseOrder()).forEach { it.toFile().delete() }
     }
+
+    @Test
+    fun `parse selects matching arm64 apk on 64-bit phone and armv7 apk on 32-bit tv`() {
+        val payload = """
+            {
+              "tag_name": "v1.1.3",
+              "body": "ABI splits",
+              "assets": [
+                {
+                  "name": "app-universal-release.apk",
+                  "size": 52000000,
+                  "browser_download_url": "https://example.invalid/universal.apk"
+                },
+                {
+                  "name": "app-arm64-v8a-release.apk",
+                  "size": 33000000,
+                  "browser_download_url": "https://example.invalid/arm64.apk"
+                },
+                {
+                  "name": "app-armeabi-v7a-release.apk",
+                  "size": 26000000,
+                  "browser_download_url": "https://example.invalid/armv7.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val phone = AppUpdateChecker.parseLatestRelease(payload, listOf("arm64-v8a", "armeabi-v7a", "armeabi"))
+        assertEquals("app-arm64-v8a-release.apk", phone?.fileName)
+        assertEquals("https://example.invalid/arm64.apk", phone?.apkUrl)
+        assertEquals(33_000_000L, phone?.sizeBytes)
+
+        val tv = AppUpdateChecker.parseLatestRelease(payload, listOf("armeabi-v7a", "armeabi"))
+        assertEquals("app-armeabi-v7a-release.apk", tv?.fileName)
+        assertEquals("https://example.invalid/armv7.apk", tv?.apkUrl)
+
+        val emulator = AppUpdateChecker.parseLatestRelease(payload, listOf("x86_64", "arm64-v8a", "x86"))
+        assertEquals("app-arm64-v8a-release.apk", emulator?.fileName)
+
+        val fallback = AppUpdateChecker.parseLatestRelease(payload, listOf("riscv64"))
+        assertEquals("app-universal-release.apk", fallback?.fileName)
+    }
+
+    @Test
+    fun `parse avoids x86 matching x86_64 and refuses incompatible abi when universal is absent`() {
+        val payload = """
+            {
+              "tag_name": "v1.1.3",
+              "body": "",
+              "assets": [
+                {
+                  "name": "app-arm64-v8a-release.apk",
+                  "size": 33000000,
+                  "browser_download_url": "https://example.invalid/arm64.apk"
+                },
+                {
+                  "name": "app-x86_64-release.apk",
+                  "size": 34000000,
+                  "browser_download_url": "https://example.invalid/x86_64.apk"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        assertNull(AppUpdateChecker.parseLatestRelease(payload, listOf("x86")))
+        assertNull(AppUpdateChecker.parseLatestRelease(payload, listOf("armeabi-v7a")))
+        assertEquals("app-x86_64-release.apk", AppUpdateChecker.parseLatestRelease(payload, listOf("x86_64"))?.fileName)
+    }
 }

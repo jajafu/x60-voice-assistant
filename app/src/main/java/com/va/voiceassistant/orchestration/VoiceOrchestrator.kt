@@ -223,10 +223,14 @@ class VoiceOrchestrator(
         }
         sessionId = UUID.randomUUID().toString().replace("-", "").take(8)
         M1DiagnosticsRepository.onWake(KwsModelPack.KEYWORDS_SCORE, settings.wakePhrase)
+        // 須在開始播報「我在」（USAGE_MEDIA）前同步確認是否有外部音樂正在播放，
+        // 避免自身喚醒 TTS 讓 AudioManager.isMusicActive 變為 true，誤觸 MusicCabin 暫停廣播與逾時等待。
+        val shouldPauseMusic = startingSession &&
+            runCatching { musicExecutor?.hasActiveExternalMedia() == true }.getOrDefault(false)
         transition(VoiceState.WAKE_ACK, TransitionReason.WAKE_DETECTED)
         stateJob = launchState { emit ->
             try {
-                // 暫停鬧鐘／音樂與喚醒回應同時進行：pauseForVoice() 最久要等 2 秒確認，
+                // 暫停鬧鐘／音樂與喚醒回應同時進行：pauseForVoice() 最久要等數秒確認，
                 // 順序執行會把「我在」整個擋住。仍要等兩者都完成才開始聆聽，維持 ASR 不受音樂干擾。
                 val holdJob = if (startingSession) {
                     launch {
@@ -236,9 +240,13 @@ class VoiceOrchestrator(
                             } catch (_: Exception) {
                                 false
                             }
-                            resumeMusicAfterSession = try {
-                                musicExecutor?.pauseForVoice() == true
-                            } catch (_: Exception) {
+                            resumeMusicAfterSession = if (shouldPauseMusic) {
+                                try {
+                                    musicExecutor?.pauseForVoice() == true
+                                } catch (_: Exception) {
+                                    false
+                                }
+                            } else {
                                 false
                             }
                         }
@@ -246,8 +254,20 @@ class VoiceOrchestrator(
                 } else {
                     null
                 }
+                // 系統語音辨識接管麥克風時，在播報「我在」同時提早釋放共用 AudioRecord 並預建 SpeechRecognizer，
+                // 把麥克風釋放與辨識器建立的時間重疊到「我在」播放期間，縮短可開口等待時間。
+                val asrPrepJob = if (asr.takesOverMicrophone) {
+                    launch(Dispatchers.IO) {
+                        runCatching { if (audio.isRunning()) audio.stop() }
+                        if (!isActive) return@launch
+                        runCatching { asr.prepareSession() }
+                    }
+                } else {
+                    null
+                }
                 acknowledgementPlayer.playAndAwait(speechOutput, settings.wakeAcknowledgement)
                 holdJob?.join()
+                asrPrepJob?.join()
                 emit(Command.AcknowledgementFinished)
             } catch (cancelled: CancellationException) {
                 throw cancelled
@@ -259,7 +279,7 @@ class VoiceOrchestrator(
 
     private suspend fun handleAcknowledgementFinished() {
         if (machine.state != VoiceState.WAKE_ACK) return
-        // Capture stays active during the acknowledgement. Discard its echo before accepting speech.
+        // 非接管模式於喚醒回覆期間仍持續錄音，進入聆聽前清空回音；接管模式已於 WAKE_ACK 提前停麥。
         audio.frameQueue.clear()
         beginListening(firstFrame = null, audioAlreadyRunning = audio.isRunning())
     }

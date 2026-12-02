@@ -51,12 +51,35 @@ class SystemSpeechRecognizerEngine(
     /** 當前整句等待；在 worker 執行緒建立，回呼在主執行緒交付一次。 */
     @Volatile private var episode: Episode? = null
     @Volatile private var playReadyCueForNextSession = true
+    private val closed = AtomicBoolean(false)
 
     /** 只在主執行緒存取；`SpeechRecognizer` 的建立與 destroy 都必須在主執行緒。 */
     private var recognizer: SpeechRecognizer? = null
 
     override fun setPlayReadyCue(enabled: Boolean) {
         playReadyCueForNextSession = enabled
+    }
+
+    override fun prepareSession() {
+        if (closed.get()) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            prepareOnMainThread()
+            return
+        }
+        val ready = CountDownLatch(1)
+        mainHandler.post {
+            runCatching { prepareOnMainThread() }
+            ready.countDown()
+        }
+        ready.await(PREPARE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun prepareOnMainThread() {
+        if (closed.get()) return
+        if (synchronized(lock) { episode != null }) return
+        if (recognizer == null) {
+            recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+        }
     }
 
     override fun beginSession() {
@@ -101,7 +124,10 @@ class SystemSpeechRecognizerEngine(
 
     override fun cancel() = cancelActiveRequest()
 
-    override fun close() = cancelActiveRequest()
+    override fun close() {
+        closed.set(true)
+        cancelActiveRequest()
+    }
 
     private fun startOnMainThread(current: Episode): Boolean {
         val started = CountDownLatch(1)
@@ -109,13 +135,12 @@ class SystemSpeechRecognizerEngine(
         mainHandler.post {
             // 逾時／取消後才執行到這個 post 的情況（episode 已被清掉或換新）：
             // 不建立 recognizer，避免洩漏一個仍在收音、卻沒人負責收掉的服務綁定。
-            if (synchronized(lock) { episode !== current }) {
+            if (closed.get() || synchronized(lock) { episode !== current }) {
                 started.countDown()
                 return@post
             }
             try {
-                val created = SpeechRecognizer.createSpeechRecognizer(context)
-                recognizer = created
+                val created = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also { recognizer = it }
                 created.setRecognitionListener(buildListener(current))
                 created.startListening(buildIntent())
             } catch (error: Throwable) {
@@ -254,6 +279,9 @@ class SystemSpeechRecognizerEngine(
     companion object {
         /** SpeechRecognizer：1 NETWORK_TIMEOUT、2 NETWORK、3 AUDIO、4 SERVER、6 SPEECH_TIMEOUT、7 NO_MATCH。 */
         private val SOFT_ERRORS = setOf(1, 2, 3, 4, 6, 7)
+
+        /** 主執行緒預建 recognizer 的等待上限；逾時不阻擋喚醒播報，真正啟動時再建立。 */
+        private const val PREPARE_TIMEOUT_MS = 500L
 
         /** 主執行緒建立 recognizer 的等待上限；主執行緒被佔住即視為啟動失敗。 */
         private const val MAIN_START_TIMEOUT_MS = 3_000L

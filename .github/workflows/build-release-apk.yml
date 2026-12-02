@@ -72,16 +72,31 @@ jobs:
         run: |
           Remove-Item -Force -ErrorAction SilentlyContinue "$env:GITHUB_WORKSPACE\app\ci-release.keystore"
 
-      - name: Show APK checksum
+      - name: Verify and show APK checksums
         shell: powershell
         run: |
-          Get-FileHash -Algorithm SHA256 app\build\outputs\apk\release\app-release.apk
+          $apks = @(
+            "app\build\outputs\apk\release\app-universal-release.apk",
+            "app\build\outputs\apk\release\app-arm64-v8a-release.apk",
+            "app\build\outputs\apk\release\app-armeabi-v7a-release.apk"
+          )
+          foreach ($apk in $apks) {
+            if (-not (Test-Path $apk)) {
+              throw "Expected signed release APK not found: $apk"
+            }
+            $sizeMb = [Math]::Round((Get-Item $apk).Length / 1MB, 2)
+            $hash = (Get-FileHash -Algorithm SHA256 $apk).Hash
+            Write-Output "$apk ($sizeMb MB) SHA256=$hash"
+          }
 
-      - name: Upload release APK
+      - name: Upload release APKs
         uses: actions/upload-artifact@v4
         with:
-          name: app-release
-          path: app/build/outputs/apk/release/app-release.apk
+          name: app-release-apks
+          path: |
+            app/build/outputs/apk/release/app-universal-release.apk
+            app/build/outputs/apk/release/app-arm64-v8a-release.apk
+            app/build/outputs/apk/release/app-armeabi-v7a-release.apk
 
       - name: Publish GitHub release with changelog
         shell: powershell
@@ -89,10 +104,20 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:RELEASE_TAG
-          $apk = "app\build\outputs\apk\release\app-release.apk"
+          # 先上傳 universal，確保 1.1.2 以前舊版更新器（取首個 release APK）於 32/64 位元裝置皆可安全升級；
+          # 1.1.3 起 App 會依裝置 SUPPORTED_ABIS 自動優先挑選對應位元的精簡 APK。
+          $universal = "app\build\outputs\apk\release\app-universal-release.apk"
+          $arm64 = "app\build\outputs\apk\release\app-arm64-v8a-release.apk"
+          $armv7 = "app\build\outputs\apk\release\app-armeabi-v7a-release.apk"
           cmd /c "gh release view $tag >nul 2>&1"
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $apk --clobber
+            gh release upload $tag $universal --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag $arm64 $armv7 --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag $apk --target "${{ github.sha }}" --title $tag --generate-notes
+            gh release create $tag $universal --target "${{ github.sha }}" --title $tag --generate-notes
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release upload $tag $arm64 $armv7 --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }

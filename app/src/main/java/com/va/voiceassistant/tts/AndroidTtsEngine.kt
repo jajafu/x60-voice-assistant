@@ -20,6 +20,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import java.io.File
@@ -43,9 +45,30 @@ class AndroidTtsEngine(
         .build()
 
     private data class ActiveUtterance(val id: String, val continuation: CancellableContinuation<Unit>)
+    private data class PhraseCacheKey(
+        val text: String,
+        val engine: String,
+        val voice: String,
+        val speechRate: Float,
+        val pitch: Float,
+    )
+    private class CachedPhrase(
+        val key: PhraseCacheKey,
+        val header: WavPcmHeader,
+        val wavBytes: ByteArray,
+    )
     private enum class FocusAcquisition { SESSION_HELD, ACQUIRED, DENIED }
 
     private val activeUtterance = AtomicReference<ActiveUtterance?>(null)
+    /** 專門釘住 `prewarmPhrase` 預熱的喚醒語音（如「我在」），避免被一般短句回覆洗掉。 */
+    private val prewarmedPhrase = AtomicReference<CachedPhrase?>(null)
+    private val cacheLock = Any()
+    private val shortPhraseCache = object : LinkedHashMap<PhraseCacheKey, CachedPhrase>(MAX_SHORT_CACHE_ENTRIES + 1, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PhraseCacheKey, CachedPhrase>?): Boolean =
+            size > MAX_SHORT_CACHE_ENTRIES
+    }
+    /** 串行保護所有對單一 `TextToSpeech` 實例與 `activeUtterance` 的操作（含預熱、合成與直接播放）。 */
+    private val ttsMutex = Mutex()
     private val trackLock = Any()
     private var activeTrack: AudioTrack? = null
     private val playbackCancelled = AtomicBoolean(false)
@@ -55,7 +78,9 @@ class AndroidTtsEngine(
     private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) stop()
     }
+    @Volatile
     private var tts: TextToSpeech? = null
+    @Volatile
     private var status = TtsStatus(false, message = "尚未初始化")
 
     override suspend fun initialize(): TtsStatus = withContext(Dispatchers.Main.immediate) {
@@ -150,6 +175,24 @@ class AndroidTtsEngine(
         }
     }
 
+    override suspend fun prewarmPhrase(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_CACHED_PHRASE_LENGTH) return
+        val engine = tts ?: return
+        if (!status.available) return
+        val key = phraseCacheKey(trimmed)
+        if (prewarmedPhrase.get()?.key == key) return
+        ttsMutex.withLock {
+            if (tts !== engine || !status.available || prewarmedPhrase.get()?.key == key) return
+            val synthesized = runCatching {
+                synthesizeAndParseWav(engine, trimmed, checkCancelled = false)
+            }.getOrNull() ?: return
+            if (tts === engine && status.available && synthesized.first.size <= MAX_CACHED_WAV_BYTES) {
+                prewarmedPhrase.set(CachedPhrase(key, synthesized.second, synthesized.first))
+            }
+        }
+    }
+
     override suspend fun speak(text: String) {
         if (text.isBlank()) return
         val engine = tts ?: throw TtsException("TTS 尚未初始化")
@@ -183,12 +226,52 @@ class AndroidTtsEngine(
         text: String,
         volume: Float,
     ): Boolean {
+        val trimmed = text.trim()
+        val key = phraseCacheKey(trimmed)
+        lookupCachedPhrase(key)?.let { cached ->
+            return playPcmWithGain(cached.wavBytes.copyOf(), cached.header, volume)
+        }
+
+        val synthesized = ttsMutex.withLock {
+            val hitAfterLock = lookupCachedPhrase(key)
+            if (hitAfterLock != null) {
+                hitAfterLock.wavBytes.copyOf() to hitAfterLock.header
+            } else {
+                val created = synthesizeAndParseWav(engine, text, checkCancelled = true) ?: return false
+                if (tts === engine && trimmed.length <= MAX_CACHED_PHRASE_LENGTH && created.first.size <= MAX_CACHED_WAV_BYTES) {
+                    val entry = CachedPhrase(key, created.second, created.first.copyOf())
+                    synchronized(cacheLock) { shortPhraseCache[key] = entry }
+                }
+                created
+            }
+        }
+        return playPcmWithGain(synthesized.first, synthesized.second, volume)
+    }
+
+    private fun lookupCachedPhrase(key: PhraseCacheKey): CachedPhrase? {
+        prewarmedPhrase.get()?.takeIf { it.key == key }?.let { return it }
+        return synchronized(cacheLock) { shortPhraseCache[key] }
+    }
+
+    private fun phraseCacheKey(trimmedText: String): PhraseCacheKey = PhraseCacheKey(
+        text = trimmedText,
+        engine = status.engine,
+        voice = status.voice,
+        speechRate = settings.speechRate,
+        pitch = settings.pitch,
+    )
+
+    private suspend fun synthesizeAndParseWav(
+        engine: TextToSpeech,
+        text: String,
+        checkCancelled: Boolean,
+    ): Pair<ByteArray, WavPcmHeader>? {
         val tempFile = withContext(Dispatchers.IO) {
             runCatching {
                 cacheDirectory.mkdirs()
                 File(cacheDirectory, "utt-${UUID.randomUUID()}.wav")
             }.getOrNull()
-        } ?: return false
+        } ?: return null
 
         try {
             val utteranceId = "synth-${UUID.randomUUID()}"
@@ -202,7 +285,7 @@ class AndroidTtsEngine(
             } catch (_: Exception) {
                 false
             }
-            if (!synthesized || playbackCancelled.get()) return false
+            if (!synthesized || (checkCancelled && playbackCancelled.get())) return null
 
             val wavBytes = withContext(Dispatchers.IO) {
                 if (tempFile.isFile && tempFile.length() in 44L..MAX_WAV_BYTES) {
@@ -210,10 +293,10 @@ class AndroidTtsEngine(
                 } else {
                     null
                 }
-            } ?: return false
+            } ?: return null
 
-            val header = PcmAudioGain.parseWavHeader(wavBytes) ?: return false
-            return playPcmWithGain(wavBytes, header, volume)
+            val header = PcmAudioGain.parseWavHeader(wavBytes) ?: return null
+            return wavBytes to header
         } finally {
             withContext(NonCancellable + Dispatchers.IO) {
                 runCatching { tempFile.delete() }
@@ -334,9 +417,15 @@ class AndroidTtsEngine(
                 offset += written
                 totalWrittenBytes += written
             }
-            // 補約 50ms 尾靜音，避免最後幾個音節被部分裝置 HAL 截尾。
+            // 補短尾靜音避免部分裝置 HAL 截尾；極短喚醒回覆（<= 1 秒）只需 20ms，減少交棒等待。
             if (!playbackCancelled.get() && isActive && totalWrittenBytes > 0L) {
-                val tailBytes = ((header.sampleRateHz * TAIL_SILENCE_MS / 1_000L) * bytesPerFrame).toInt()
+                val pcmDurationMs = (header.dataSize.toLong() * 1_000L) / (header.sampleRateHz.toLong() * bytesPerFrame)
+                val tailSilenceMs = if (pcmDurationMs <= SHORT_UTTERANCE_THRESHOLD_MS) {
+                    SHORT_TAIL_SILENCE_MS
+                } else {
+                    TAIL_SILENCE_MS
+                }
+                val tailBytes = ((header.sampleRateHz * tailSilenceMs / 1_000L) * bytesPerFrame).toInt()
                 if (tailBytes > 0) {
                     val silence = ByteArray(tailBytes)
                     val written = track.write(silence, 0, silence.size, AudioTrack.WRITE_BLOCKING)
@@ -378,20 +467,23 @@ class AndroidTtsEngine(
     }
 
     private suspend fun speakDirect(engine: TextToSpeech, text: String, volume: Float) {
-        val utteranceId = "answer-${UUID.randomUUID()}"
-        suspendCancellableCoroutine { continuation ->
-            val active = ActiveUtterance(utteranceId, continuation)
-            activeUtterance.set(active)
-            continuation.invokeOnCancellation {
-                if (activeUtterance.compareAndSet(active, null)) engine.stop()
-            }
-            val params = Bundle().apply {
-                putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
-                putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.0f, 1.0f))
-            }
-            val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
-            if (result != TextToSpeech.SUCCESS && activeUtterance.compareAndSet(active, null)) {
-                continuation.resumeWithException(TtsException("TTS 播放要求失敗"))
+        ttsMutex.withLock {
+            if (playbackCancelled.get()) return
+            val utteranceId = "answer-${UUID.randomUUID()}"
+            suspendCancellableCoroutine { continuation ->
+                val active = ActiveUtterance(utteranceId, continuation)
+                activeUtterance.set(active)
+                continuation.invokeOnCancellation {
+                    if (activeUtterance.compareAndSet(active, null)) engine.stop()
+                }
+                val params = Bundle().apply {
+                    putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
+                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0.0f, 1.0f))
+                }
+                val result = engine.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                if (result != TextToSpeech.SUCCESS && activeUtterance.compareAndSet(active, null)) {
+                    continuation.resumeWithException(TtsException("TTS 播放要求失敗"))
+                }
             }
         }
     }
@@ -500,6 +592,8 @@ class AndroidTtsEngine(
 
     private fun shutdownTtsOnly() {
         stop()
+        prewarmedPhrase.set(null)
+        synchronized(cacheLock) { shortPhraseCache.clear() }
         tts?.shutdown()
         tts = null
     }
@@ -514,11 +608,17 @@ class AndroidTtsEngine(
         const val MAX_OUTPUT_VOLUME = 2.0f
         const val CACHE_DIR_NAME = "tts_tmp"
         const val WRITE_CHUNK_BYTES = 4_096
+        const val SHORT_UTTERANCE_THRESHOLD_MS = 1_000L
+        const val SHORT_TAIL_SILENCE_MS = 20L
         const val TAIL_SILENCE_MS = 50L
-        const val DRAIN_POLL_INTERVAL_MS = 15L
+        const val DRAIN_POLL_INTERVAL_MS = 10L
         const val DRAIN_EXTRA_TIMEOUT_MS = 500L
         const val MIN_DRAIN_TIMEOUT_MS = 800L
         const val SYNTHESIS_TIMEOUT_MS = 10_000L
+        /** 僅快取短喚醒語句（如「我在」）與少量常見短回覆，避免長答案佔用記憶體。 */
+        const val MAX_CACHED_PHRASE_LENGTH = 20
+        const val MAX_SHORT_CACHE_ENTRIES = 4
+        const val MAX_CACHED_WAV_BYTES = 512 * 1024
         /** 單句合成 WAV 上限（約 30 秒 48kHz stereo PCM），避免異常引擎產出過大暫存檔導致 OOM。 */
         const val MAX_WAV_BYTES = 8 * 1024 * 1024L
     }

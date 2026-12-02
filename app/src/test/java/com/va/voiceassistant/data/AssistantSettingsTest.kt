@@ -5,6 +5,14 @@ import org.junit.Test
 
 class AssistantSettingsTest {
     @Test
+    fun `llm defaults prefill Agnes AI base url model and endpoint`() {
+        val defaults = AssistantSettings()
+        assertEquals("https://apihub.agnes-ai.com/v1", defaults.baseUrl)
+        assertEquals("agnes-3.0-flash", defaults.model)
+        assertEquals("/chat/completions", defaults.endpoint)
+    }
+
+    @Test
     fun `llm transcript correction is enabled by default`() {
         assertEquals(true, AssistantSettings().llmCorrectionEnabled)
     }

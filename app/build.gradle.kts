@@ -15,17 +15,22 @@ android {
         applicationId = "com.va.voiceassistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 54
-        versionName = "1.1.2"
-
-        ndk {
-            abiFilters += "arm64-v8a"
-            // 電視機上盒等 32 位元裝置（如海爾 Android TV）需要 v7a 才裝得上。
-            abiFilters += "armeabi-v7a"
-        }
+        versionCode = 55
+        versionName = "1.1.3"
 
         testInstrumentationRunner = "com.va.voiceassistant.KeystoreInstrumentation"
         vectorDrawables.useSupportLibrary = true
+    }
+
+    // 拆分為 arm64-v8a、armeabi-v7a（32 位元電視／機上盒）與 universal 三個 APK，
+    // 減少各裝置下載體積並保留通用版供舊版更新器與手動安裝使用。
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
     }
 
     signingConfigs {
@@ -71,12 +76,14 @@ android {
 
     packaging {
         resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
-        // libsherpa-onnx-jni.so 僅相依 libonnxruntime.so 與系統庫，不含 c-api/cxx-api；
-        // 排除 AAR 附帶的 C/C++ API 原生庫，可在雙 ABI 下省去約 9 MB 體積。
+        // 1. libsherpa-onnx-jni.so 僅相依 libonnxruntime.so 與系統庫，不含 c-api/cxx-api（省約 9 MB）。
+        // 2. 啟用 splits.abi + isUniversalApk 後，排除 AAR 內用不到的 x86/x86_64，避免 universal 暴增 ~60 MB。
         jniLibs {
             excludes += listOf(
                 "**/libsherpa-onnx-c-api.so",
                 "**/libsherpa-onnx-cxx-api.so",
+                "lib/x86/**",
+                "lib/x86_64/**",
             )
         }
     }

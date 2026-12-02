@@ -76,6 +76,8 @@ internal fun SettingsPage(
     musicCabinFavoriteAccessGranted: Boolean,
     onOpenMusicCabinFavoriteAccess: () -> Unit,
     onOpenDiagnostics: () -> Unit,
+    onOpenAgnesGuide: () -> Unit,
+    onShowFeedback: (String) -> Unit,
     ttsEngines: List<TtsEngineOption>,
     ttsVoices: List<TtsVoiceOption>,
     ttsVoicesLoading: Boolean,
@@ -215,9 +217,33 @@ internal fun SettingsPage(
             item {
                 SectionCard(
                     title = "AI 模型與連線",
-                    subtitle = "語音辨識使用手機系統服務；一般問答送至下方 OpenAI 相容端點。",
+                    subtitle = "語音辨識使用手機系統服務；一般問答送至下方 OpenAI 相容端點（預設 Agnes AI）。",
                 ) {
                     StatusPill(if (saved.connectionVerified) "連線已驗證" else "尚未驗證", saved.connectionVerified)
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedButton(
+                            onClick = onOpenAgnesGuide,
+                            modifier = Modifier.weight(1f).height(46.dp),
+                        ) {
+                            Text("Agnes 申請教學")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                draft = draft.copy(
+                                    baseUrl = AssistantSettings.DEFAULT_LLM_BASE_URL,
+                                    model = AssistantSettings.DEFAULT_LLM_MODEL,
+                                    endpoint = AssistantSettings.DEFAULT_LLM_ENDPOINT,
+                                )
+                                onShowFeedback("已填入 Agnes 預設網址與模型，請貼上 API Key 並測試連線。")
+                            },
+                            modifier = Modifier.weight(1f).height(46.dp),
+                        ) {
+                            Text("套用 Agnes 預設")
+                        }
+                    }
                     SettingsField("Base URL", draft.baseUrl, enabled = true) { draft = draft.copy(baseUrl = it) }
                     SettingsField("Model", draft.model, enabled = true) { draft = draft.copy(model = it) }
                     SettingsField("Endpoint", draft.endpoint, enabled = true) { draft = draft.copy(endpoint = it) }

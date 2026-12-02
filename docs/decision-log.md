@@ -266,3 +266,20 @@
 - **進入系統聆聽瞬間播放短提示音**：`SystemSpeechRecognizerEngine` 於 `RecognitionListener.onReadyForSpeech()` 單次觸發 `WakeAcknowledgementPlayer.playListeningReadyCue()`（90 ms 短促 `TONE_PROP_BEEP`，不搶 AudioFocus），讓使用者聽到「我在」後的「叮」即可開口，避免說太快漏字。
 - **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug assembleRelease` 全部通過（Debug／Release 單元測試各 285 項、0 失敗 0 跳過）；Debug APK 為 62.89 MB（SHA-256 `55AD76B24F98CD54581FF68828999B240E7234C10FC9922DF3733FED1629876B`），Release APK（未簽章）為 51.37 MB（SHA-256 `3441F010A2B589A53E596FC7B2B24357E6474267B94FB88CBD75B4CB1370EB61`）。已於 MuMu `vmindex 0`（Android 15／API 35，arm64-v8a）完成覆蓋安裝（53→54）、啟動（`MainActivity` 在前景、PID 存活、`logcat` 無致命錯誤）。MusicCabin 手機冷啟動喚起、新通道無誤報與系統 ASR 就緒提示音（含防自錄與實機聽感）**待真機驗收**。
 - 版號 `1.1.2`／`versionCode 54`（行為變更且交付新 APK）。
+
+## 1.1.3（2026-12-02，task/v1-1-3-cue-latency-agnes-abi，使用者核准：提示音放大、喚醒延遲優化、Agnes API 預設與教學、三版本 ABI 分包）
+
+- **開始聆聽提示音放大（≥ 2 倍響度）**：新增純 Kotlin 雙音提示音合成器 `ListeningCueSynth`（16 kHz PCM16 單聲道、880 Hz 45 ms + 1318.51 Hz 65 ms、5 ms 平滑餘弦淡入淡出、峰值 0.95）；`WakeAcknowledgementPlayer.playListeningReadyCue()` 改以預熱可重用的 `AudioTrack`（`MODE_STATIC`、`USAGE_MEDIA`、`CONTENT_TYPE_SONIFICATION`）搭配 `LoudnessEnhancer(+900 mB)` 播放且不搶佔 AudioFocus，並於 `reloadStaticData()` 或播放異常時自動釋放重建並回退 `ToneGenerator(100)`。
+- **縮短「我在」播完到開始收音的間隔**：
+  - 修復 `VoiceOrchestrator.handleWakeDetected()` 與「我在」TTS 並行呼叫 `musicExecutor.pauseForVoice()` 的隱性競態：改於播放「我在」前同步以 `MusicActionExecutor.hasActiveExternalMedia()` 判斷，避免自身 `USAGE_MEDIA` TTS 誤觸 `audioManager.isMusicActive == true` 而對未執行的 MusicCabin 送出暫停廣播並等待逾時（1–4 秒）。
+  - `SpeechOutputEngine` 新增 `prewarmPhrase(text)`，`AndroidTtsEngine` 以獨立 `prewarmedPhrase` 釘住預熱喚醒回覆（另附 4 筆短語 LRU）並以 `ttsMutex` 串行保護所有 `TextToSpeech` 呼叫（含 `speakDirect()`），短語（≤ 1 秒）尾靜音縮為 20 ms、排空輪詢縮為 10 ms；`VoiceForegroundService` 啟動後背景預熱喚醒回覆與聆聽提示音。
+  - `SpeechRecognizerEngine` 新增 `prepareSession()`，`SystemSpeechRecognizerEngine` 支援主執行緒預建 `SpeechRecognizer` 並於啟動時重用；`VoiceOrchestrator` 於 `WAKE_ACK` 播報「我在」同時提早釋放共用 `AudioRecord` 並預建辨識器，將釋放與建立時間重疊到播報期間。
+- **Agnes AI 預設值與 App 內 API 申請教學**：依 `F:\EngRemeber` 設定，全新安裝預設填入 `https://apihub.agnes-ai.com/v1` 與 `agnes-3.0-flash`（既有已儲存設定完整保留，未輸入 API Key 且未驗證前不發送請求）；新增 `AgnesApiGuidePage`（四步驟申請教學、複製參數、開啟 `https://agnes-ai.com`、一鍵套用預設、`agnes-2.5-flash` 2026/11/30 停用與 Keystore 安全提醒、401/403/404/逾時排除），並在「設定 → AI 模型與連線」提供教學與一鍵套用入口。
+- **三版本 ABI 分包與自動依位元更新**：`app/build.gradle.kts` 移除 `defaultConfig.ndk.abiFilters`，改啟用 `splits.abi`（`arm64-v8a`、`armeabi-v7a`、`isUniversalApk = true`），並於 `packaging.jniLibs.excludes` 排除未使用的 `lib/x86/**` 與 `lib/x86_64/**`，使三個未簽章 Release APK 分別為 `arm64-v8a` **33.40 MB**、`armeabi-v7a` **25.54 MB**、`universal` **51.37 MB**。`AppUpdateChecker.parseLatestRelease()` 依 `Build.SUPPORTED_ABIS` 優先序匹配精簡 APK，找不到時依序回退 `universal`、舊版無 ABI 標記單檔，避免於無通用版時誤選不相容位元。`.github/workflows/build-release-apk.yml` 驗證、上傳並發布三個簽章 APK，且優先上傳 `app-universal-release.apk` 以維持 1.1.2 以前舊版更新器相容。
+- **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug assembleRelease` 全部通過（Debug／Release 單元測試各 291 項、0 失敗 0 跳過），並經獨立審查子代理完成審查與修正。APK 雜湊（未簽章 Release）：
+  - `app-arm64-v8a-release-unsigned.apk`（33.40 MB）：`8E9AA1F7AF724F6803B5501B669D5510242EF20006F8EDCFBD88BEF48F28E56A`
+  - `app-armeabi-v7a-release-unsigned.apk`（25.54 MB）：`9F900D34EA355B79AA76FE462151C3386EF57A95B90EAD7AD7C6A9FE090CCE7D`
+  - `app-universal-release-unsigned.apk`（51.37 MB）：`50F82821D1C767BEE4E805512A43017E2659DD2A72CF591D4A97D222E009F706`
+  - `app-arm64-v8a-debug.apk`（45.26 MB）：`43ED44A1F5C9BBE8DD1307F6AA9EB158351637C820610AFEFC7B1179674A954E`
+  已於 MuMu `vmindex 0`（Android 15／API 35，arm64-v8a）完成 `app-arm64-v8a-debug.apk` 覆蓋安裝（54→55）、冷啟動（`MainActivity` 前景、PID 存活、`logcat` 無 App 致命錯誤）與設定頁／Agnes 申請教學頁／一鍵套用預設實測截圖。提示音實機響度與防自收音、喚醒到開始收音實測體感延遲、Agnes 真實 API Key 連線、32/64 位元實機自動更新挑選對應 ABI APK 與 R8 Release 實機表現**待真機驗收**。
+- 版號 `1.1.3`／`versionCode 55`（行為、UI 與發佈產物變更，交付三版本 APK）。

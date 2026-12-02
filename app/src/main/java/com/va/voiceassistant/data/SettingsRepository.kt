@@ -74,9 +74,9 @@ class SettingsRepository(private val context: Context) {
         wakePhrase = prefs[Keys.WAKE_PHRASE] ?: AssistantSettings.DEFAULT_WAKE_PHRASE,
         wakeAcknowledgement = prefs[Keys.WAKE_ACKNOWLEDGEMENT]
             ?: AssistantSettings.DEFAULT_WAKE_ACKNOWLEDGEMENT,
-        baseUrl = prefs[Keys.BASE_URL].orEmpty(),
-        model = prefs[Keys.MODEL].orEmpty(),
-        endpoint = prefs[Keys.ENDPOINT] ?: "/chat/completions",
+        baseUrl = prefs[Keys.BASE_URL] ?: AssistantSettings.DEFAULT_LLM_BASE_URL,
+        model = prefs[Keys.MODEL] ?: AssistantSettings.DEFAULT_LLM_MODEL,
+        endpoint = prefs[Keys.ENDPOINT] ?: AssistantSettings.DEFAULT_LLM_ENDPOINT,
         streaming = prefs[Keys.STREAMING] ?: true,
         temperature = prefs[Keys.TEMPERATURE] ?: 0.3,
         maxOutputTokens = prefs[Keys.MAX_OUTPUT_TOKENS] ?: 512,

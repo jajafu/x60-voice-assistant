@@ -69,8 +69,22 @@ class VoiceOrchestratorTest {
             // 整句結果直接從 LISTENING 交逐字稿，未經本機 VAD 端點。
             awaitState(f, VoiceState.SPEAKING)
             assertTrue(f.audio.running)
+            assertTrue("系統辨識應於喚醒回覆期間預先準備", engine.prepareCalls >= 1)
             assertEquals("解釋天空的顏色", f.provider.requests.single().messages.last().content)
         } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `wake skips music pause broadcast when no external media is active`() = runTest {
+        val music = FakeMusic(pauseResult = true, activeExternalMedia = false)
+        val f = Fixture(backgroundScope, music = music)
+        try {
+            startListening(f)
+            assertEquals("沒有外部音樂播放時，喚醒不應送出音樂暫停廣播", 0, music.pauseCalls)
+            f.voice.cancelSession()
+            runCurrent()
+            assertEquals(0, music.resumeCalls)
+        } finally { dispose(f) }
     }
 
     @Test
@@ -858,7 +872,12 @@ class VoiceOrchestratorTest {
             private set
         @Volatile var cancelRequests = 0
             private set
+        @Volatile var prepareCalls = 0
+            private set
 
+        override fun prepareSession() {
+            prepareCalls += 1
+        }
         override fun beginSession() = Unit
         override fun accept(frame: AudioFrame): String? = null
         override fun finish(): AsrResult {
@@ -926,12 +945,14 @@ class VoiceOrchestratorTest {
     private class FakeMusic(
         private val pauseResult: Boolean = false,
         private val failure: Throwable? = null,
+        private val activeExternalMedia: Boolean = true,
     ) : MusicActionExecutor {
         val commands = mutableListOf<MusicCommand>()
         var pauseCalls = 0
         var resumeCalls = 0
         /** 在恢復音樂的當下取樣，用來檢查 TTS 是否已經先被停止。 */
         var onResume: () -> Unit = {}
+        override fun hasActiveExternalMedia(): Boolean = activeExternalMedia
         override suspend fun execute(command: MusicCommand): MusicActionResult {
             commands += command
             failure?.let { throw it }

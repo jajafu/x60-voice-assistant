@@ -263,6 +263,8 @@ class MainActivity : ComponentActivity() {
                     onOpenExactAlarmSettings = ::openExactAlarmSettings,
                     onOpenBatterySettings = ::openBatteryOptimizationSettings,
                     onOpenSystemTtsSettings = ::openSystemTtsSettings,
+                    onOpenAgnesConsole = ::openAgnesConsole,
+                    onApplyAgnesPreset = ::applyAgnesPreset,
                     onRefresh = { refreshDiagnosticsAsync() },
                     onSaveSettings = ::saveSettings,
                     onTestConnection = ::testConnection,
@@ -960,6 +962,44 @@ class MainActivity : ComponentActivity() {
                 runCatching { startActivity(Intent(Settings.ACTION_SETTINGS)) }
                     .onFailure { showFeedback("此裝置無法開啟文字轉語音設定。") }
             }
+    }
+
+    private fun openAgnesConsole() {
+        val intent = Intent(Intent.ACTION_VIEW, AssistantSettings.AGNES_CONSOLE_URL.toUri())
+        runCatching { startActivity(intent) }
+            .onFailure { showFeedback("無法開啟瀏覽器，請手動前往 ${AssistantSettings.AGNES_CONSOLE_URL}") }
+    }
+
+    private fun applyAgnesPreset() {
+        lifecycleScope.launch {
+            var alreadyVerified = false
+            runCatching {
+                val current = settingsRepository.current()
+                val unchanged = current.baseUrl == AssistantSettings.DEFAULT_LLM_BASE_URL &&
+                    current.model == AssistantSettings.DEFAULT_LLM_MODEL &&
+                    current.endpoint == AssistantSettings.DEFAULT_LLM_ENDPOINT
+                alreadyVerified = current.connectionVerified && unchanged
+                settingsRepository.save(
+                    current.copy(
+                        baseUrl = AssistantSettings.DEFAULT_LLM_BASE_URL,
+                        model = AssistantSettings.DEFAULT_LLM_MODEL,
+                        endpoint = AssistantSettings.DEFAULT_LLM_ENDPOINT,
+                        connectionVerified = alreadyVerified,
+                    ),
+                )
+            }.onSuccess {
+                settingsSyncVersion++
+                showFeedback(
+                    if (alreadyVerified) {
+                        "目前已套用 Agnes 預設且連線已驗證。"
+                    } else {
+                        "已套用 Agnes 預設網址與模型，請貼上 API Key 並按「測試 LLM 連線」。"
+                    },
+                )
+            }.onFailure {
+                showFeedback("套用 Agnes 預設失敗：${it.message ?: it.javaClass.simpleName}")
+            }
+        }
     }
 
     private fun formatBytes(bytes: Long): String {

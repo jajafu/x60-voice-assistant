@@ -1,9 +1,11 @@
 package com.va.voiceassistant.update
 
+import android.os.Build
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -48,8 +50,15 @@ object AppUpdateChecker {
     private var lastCheckTime = 0L
 
     private val json = Json { ignoreUnknownKeys = true }
+    private val knownAbiTokens = listOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86")
 
-    fun parseLatestRelease(payload: String): AppUpdateInfo? {
+    internal fun deviceSupportedAbis(): List<String> =
+        runCatching { Build.SUPPORTED_ABIS?.toList() }.getOrNull().orEmpty()
+
+    fun parseLatestRelease(
+        payload: String,
+        supportedAbis: List<String> = deviceSupportedAbis(),
+    ): AppUpdateInfo? {
         val root = json.parseToJsonElement(payload).jsonObject
         val tag = root["tag_name"]?.jsonPrimitive?.content?.trim().orEmpty()
         if (tag.isEmpty()) return null
@@ -63,14 +72,48 @@ object AppUpdateChecker {
                 obj["browser_download_url"]?.jsonPrimitive?.content?.isNotEmpty() == true
         }
         if (apkAssets.isEmpty()) return null
-        val chosen = apkAssets.firstOrNull { obj ->
+        val releaseAssets = apkAssets.filter { obj ->
             obj["name"]!!.jsonPrimitive.content.contains("release", ignoreCase = true)
-        } ?: apkAssets.first()
+        }
+        val candidates = if (releaseAssets.isNotEmpty()) releaseAssets else apkAssets
+        val chosen = selectBestApkForAbis(candidates, supportedAbis) ?: return null
         val name = chosen["name"]!!.jsonPrimitive.content
         val url = chosen["browser_download_url"]!!.jsonPrimitive.content
         val size = chosen["size"]?.jsonPrimitive?.long ?: 0L
         return AppUpdateInfo(tag, url, name, size, notes)
     }
+
+    /**
+     * 依裝置 `SUPPORTED_ABIS` 優先序挑選最相容的 APK：
+     * 1. 完全符合裝置偏好 ABI 的精簡版（如 `app-arm64-v8a-release.apk`、`app-armeabi-v7a-release.apk`）
+     * 2. 通用版（`universal`）
+     * 3. 未標註 ABI 的舊版單一 APK（如 `app-release.apk`）
+     * 4. 若呼叫端未提供任何 ABI（如 JVM 測試），退回首顆候選；否則回傳 null，避免下載不相容位元的 APK。
+     */
+    private fun selectBestApkForAbis(
+        candidates: List<JsonObject>,
+        supportedAbis: List<String>,
+    ): JsonObject? {
+        for (abi in supportedAbis) {
+            val trimmed = abi.trim()
+            if (trimmed.isEmpty()) continue
+            candidates.firstOrNull { obj ->
+                hasFileToken(obj["name"]!!.jsonPrimitive.content, trimmed)
+            }?.let { return it }
+        }
+        candidates.firstOrNull { obj ->
+            hasFileToken(obj["name"]!!.jsonPrimitive.content, "universal")
+        }?.let { return it }
+        candidates.firstOrNull { obj ->
+            val fileName = obj["name"]!!.jsonPrimitive.content
+            knownAbiTokens.none { token -> hasFileToken(fileName, token) }
+        }?.let { return it }
+        return if (supportedAbis.isEmpty()) candidates.firstOrNull() else null
+    }
+
+    private fun hasFileToken(fileName: String, token: String): Boolean =
+        Regex("(^|[-.])${Regex.escape(token)}([-.]|$)", RegexOption.IGNORE_CASE)
+            .containsMatchIn(fileName)
 
     /** Compares version strings like "1.0.6" vs "1.0.5"; leading "v" is ignored. */
     fun isNewerVersion(remoteTag: String, localVersion: String): Boolean {

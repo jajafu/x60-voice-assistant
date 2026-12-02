@@ -4,9 +4,9 @@ data class AssistantSettings(
     val autoStartListening: Boolean = false,
     val wakePhrase: String = DEFAULT_WAKE_PHRASE,
     val wakeAcknowledgement: String = DEFAULT_WAKE_ACKNOWLEDGEMENT,
-    val baseUrl: String = "",
-    val model: String = "",
-    val endpoint: String = "/chat/completions",
+    val baseUrl: String = DEFAULT_LLM_BASE_URL,
+    val model: String = DEFAULT_LLM_MODEL,
+    val endpoint: String = DEFAULT_LLM_ENDPOINT,
     val streaming: Boolean = true,
     val temperature: Double = 0.3,
     val maxOutputTokens: Int = 512,
@@ -77,6 +77,11 @@ data class AssistantSettings(
         const val MAX_WAKE_PHRASE_LENGTH = 8
         const val DEFAULT_WAKE_ACKNOWLEDGEMENT = "我在"
         const val MAX_WAKE_ACKNOWLEDGEMENT_LENGTH = 20
+        /** 預設 LLM 端點採用 Agnes AI（相容 OpenAI Chat Completions；agnes-2.5-flash 將於 2026/11/30 停用）。 */
+        const val DEFAULT_LLM_BASE_URL = "https://apihub.agnes-ai.com/v1"
+        const val DEFAULT_LLM_MODEL = "agnes-3.0-flash"
+        const val DEFAULT_LLM_ENDPOINT = "/chat/completions"
+        const val AGNES_CONSOLE_URL = "https://agnes-ai.com"
         const val DEFAULT_MUSIC_APP_NAME = "MusicCabin"
         const val DEFAULT_MUSIC_PACKAGE_NAME = "com.jajafu.musiccabin"
         const val DEFAULT_MUSIC_SERVICE_NAME = "com.metrolist.music.playback.MusicService"

@@ -364,6 +364,13 @@ class VoiceForegroundService : Service() {
             M1DiagnosticsRepository.setAsrModel(SystemSpeechRecognizerSupport.MODEL_ID)
             startHealthPublishing()
             created.start()
+            // 背景預熱開始聆聽提示音與喚醒回覆語音（「我在」），讓首次喚醒即可零合成延遲回應。
+            ackPlayer.prewarmListeningReadyCue()
+            if (ttsStatus.available) {
+                serviceScope.launch(Dispatchers.IO) {
+                    runCatching { ttsEngine.prewarmPhrase(settings.wakeAcknowledgement) }
+                }
+            }
         } catch (cancelled: CancellationException) {
             runCatching { createdKws.getAndSet(null)?.close() }
             runCatching { createdVad.getAndSet(null)?.close() }
