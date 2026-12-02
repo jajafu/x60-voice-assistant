@@ -64,7 +64,13 @@ jobs:
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: .\gradlew.bat assembleRelease
+        run: |
+          try {
+            .\gradlew.bat --no-daemon assembleRelease
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue "$env:GITHUB_WORKSPACE\app\ci-release.keystore"
+          }
 
       - name: Discard restored keystore
         if: always()
