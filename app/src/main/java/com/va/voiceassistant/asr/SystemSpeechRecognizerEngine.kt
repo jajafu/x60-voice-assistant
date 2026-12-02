@@ -51,6 +51,7 @@ class SystemSpeechRecognizerEngine(
     /** 當前整句等待；在 worker 執行緒建立，回呼在主執行緒交付一次。 */
     @Volatile private var episode: Episode? = null
     @Volatile private var playReadyCueForNextSession = true
+    @Volatile private var waitForSpeechTimeoutOverrideMs: Long? = null
     private val closed = AtomicBoolean(false)
 
     /** 只在主執行緒存取；`SpeechRecognizer` 的建立與 destroy 都必須在主執行緒。 */
@@ -58,6 +59,10 @@ class SystemSpeechRecognizerEngine(
 
     override fun setPlayReadyCue(enabled: Boolean) {
         playReadyCueForNextSession = enabled
+    }
+
+    override fun setWaitForSpeechTimeoutMs(timeoutMs: Long?) {
+        waitForSpeechTimeoutOverrideMs = timeoutMs?.takeIf { it > 0L }
     }
 
     override fun prepareSession() {
@@ -92,12 +97,15 @@ class SystemSpeechRecognizerEngine(
     override fun finish(): AsrResult {
         val startedMs = clock.elapsedRealtimeMs()
         val current = synchronized(lock) {
-            Episode(playReadyCue = playReadyCueForNextSession).also { episode = it }
-        }
-        if (!startOnMainThread(current)) {
-            throw IllegalStateException(current.pendingError ?: "system-asr-error:start-failed")
+            Episode(
+                playReadyCue = playReadyCueForNextSession,
+                waitForSpeechBudgetMs = waitForSpeechTimeoutOverrideMs ?: waitForSpeechMs,
+            ).also { episode = it }
         }
         try {
+            if (!startOnMainThread(current)) {
+                throw IllegalStateException(current.pendingError ?: "system-asr-error:start-failed")
+            }
             val text = awaitWithWatchdog(current, startedMs)
             val recognitionMs = clock.elapsedRealtimeMs() - startedMs
             return AsrResult(
@@ -108,25 +116,36 @@ class SystemSpeechRecognizerEngine(
                 finalLatencyMs = recognitionMs,
             )
         } finally {
-            // 等待結束（含取消路徑）後等主執行緒收掉系統 recognizer，麥克風才算交還共用 AudioRecord。
+            // 等待結束（含啟動失敗與取消路徑）後清除 episode 並等主執行緒收掉系統 recognizer，
+            // 麥克風才算交還共用 AudioRecord，且後續 prepareSession() 不會誤認仍有進行中請求。
             synchronized(lock) { if (episode === current) episode = null }
             stopAndDestroyRecognition()
         }
     }
 
-    /** 只取消進行中的聆聽；完成、過期或無引擎時也不會重複交付。 */
+    /** 只取消進行中的聆聽；沒有進行中請求時保留 prepareSession() 預建的 recognizer，避免狀態切換前被提前銷毀。 */
     override fun cancelActiveRequest() {
+        val hadActive = synchronized(lock) {
+            val active = episode
+            active?.deliverText(null)
+            active != null
+        }
+        if (hadActive) {
+            stopAndDestroyRecognition()
+        }
+    }
+
+    override fun cancel() {
         synchronized(lock) {
             episode?.deliverText(null)
+            episode = null
         }
         stopAndDestroyRecognition()
     }
 
-    override fun cancel() = cancelActiveRequest()
-
     override fun close() {
         closed.set(true)
-        cancelActiveRequest()
+        cancel()
     }
 
     private fun startOnMainThread(current: Episode): Boolean {
@@ -168,17 +187,18 @@ class SystemSpeechRecognizerEngine(
      */
     private fun awaitWithWatchdog(current: Episode, startedMs: Long): String? {
         while (true) {
-            val anchorMs: Long
-            val budgetMs: Long
             val now = clock.elapsedRealtimeMs()
-            when {
-                current.speechStartMs >= 0L -> { anchorMs = current.speechStartMs; budgetMs = maxUtteranceMs }
-                current.readyMs >= 0L -> { anchorMs = current.readyMs; budgetMs = waitForSpeechMs }
-                else -> { anchorMs = startedMs; budgetMs = waitForSpeechMs }
-            }
-            val remainingMs = budgetMs - (now - anchorMs)
-            if (remainingMs <= 0) return null
-            if (current.latch.await(remainingMs, TimeUnit.MILLISECONDS)) {
+            val sleepMs = computeWatchdogWaitMs(
+                nowMs = now,
+                startedMs = startedMs,
+                readyMs = current.readyMs,
+                speechStartMs = current.speechStartMs,
+                coldStartTimeoutMs = waitForSpeechMs,
+                waitForSpeechBudgetMs = current.waitForSpeechBudgetMs,
+                maxUtteranceMs = maxUtteranceMs,
+            )
+            if (sleepMs <= 0L) return null
+            if (current.latch.await(sleepMs, TimeUnit.MILLISECONDS)) {
                 current.pendingError?.let { throw IllegalStateException(it) }
                 return current.text
             }
@@ -249,7 +269,10 @@ class SystemSpeechRecognizerEngine(
      * 一次整句等待的結果信箱：主執行緒交付一次，worker 執行緒阻塞讀取。
      * ready／開口綁定本 Episode，舊 recognizer 的 callback 進不了新一輪的 timeout 計算。
      */
-    private class Episode(val playReadyCue: Boolean = true) {
+    private class Episode(
+        val playReadyCue: Boolean = true,
+        val waitForSpeechBudgetMs: Long,
+    ) {
         val latch = CountDownLatch(1)
 
         /** watchdog 預算錨點：ready 與開口的主執行緒時間戳（-1 表示尚未發生）。 */
@@ -288,5 +311,30 @@ class SystemSpeechRecognizerEngine(
 
         /** 主執行緒 destroy 的等待上限；逾時不無限等，仍會返回。 */
         private const val DESTROY_TIMEOUT_MS = 2_000L
+
+        /**
+         * 計算 watchdog 單次 `latch.await(...)` 應等待的毫秒數（回傳 `<= 0` 表示已逾時）：
+         * - 已開口（`speechStartMs >= 0`）：以 `maxUtteranceMs` 從開口起算。
+         * - 已就緒（`readyMs >= 0`）：以 `waitForSpeechBudgetMs`（預設或追問 `followUpSeconds`）從就緒起算。
+         * - 尚未就緒：冷啟動總保護上限維持 `coldStartTimeoutMs`（不隨長追問視窗拉長卡死時間），
+         *   單次 await 上限夾在 `waitForSpeechBudgetMs`，確保就緒後（即便未喚醒 latch）仍能在
+         *   `readyMs + waitForSpeechBudgetMs` 精準喚醒並結束。
+         */
+        internal fun computeWatchdogWaitMs(
+            nowMs: Long,
+            startedMs: Long,
+            readyMs: Long,
+            speechStartMs: Long,
+            coldStartTimeoutMs: Long,
+            waitForSpeechBudgetMs: Long,
+            maxUtteranceMs: Long,
+        ): Long = when {
+            speechStartMs >= 0L -> maxUtteranceMs - (nowMs - speechStartMs)
+            readyMs >= 0L -> waitForSpeechBudgetMs - (nowMs - readyMs)
+            else -> {
+                val coldRemaining = coldStartTimeoutMs - (nowMs - startedMs)
+                if (coldRemaining <= 0L) 0L else minOf(coldRemaining, waitForSpeechBudgetMs)
+            }
+        }
     }
 }

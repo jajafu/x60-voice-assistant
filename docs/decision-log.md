@@ -283,3 +283,18 @@
   - `app-arm64-v8a-debug.apk`（45.26 MB）：`43ED44A1F5C9BBE8DD1307F6AA9EB158351637C820610AFEFC7B1179674A954E`
   已於 MuMu `vmindex 0`（Android 15／API 35，arm64-v8a）完成 `app-arm64-v8a-debug.apk` 覆蓋安裝（54→55）、冷啟動（`MainActivity` 前景、PID 存活、`logcat` 無 App 致命錯誤）與設定頁／Agnes 申請教學頁／一鍵套用預設實測截圖。提示音實機響度與防自收音、喚醒到開始收音實測體感延遲、Agnes 真實 API Key 連線、32/64 位元實機自動更新挑選對應 ABI APK 與 R8 Release 實機表現**待真機驗收**。
 - 版號 `1.1.3`／`versionCode 55`（行為、UI 與發佈產物變更，交付三版本 APK）。
+
+## 1.1.4（2026-12-02，main，使用者核准：Follow Up 追問提示音直連系統辨識、點歌查詢改為「歌名 歌手」）
+
+- **背景**：使用者實機安裝 1.1.3 後回饋主流程皆正常，但有兩項問題：(1) 開啟 Follow Up 時不知道何時可開始追問，且追問開口後仍常有開頭漏收；(2) 點歌說「梁靜茹的如果有一天／勇氣」時，MusicCabin 常改播梁靜茹其他歌（不加歌手則都正確）。
+- **根因**：
+  - Follow Up：`VoiceOrchestrator.enterFollowUp()` 沿用早年本機辨識設計，先用共用 `AudioRecord` + 本機 VAD 偵測開口後才停麥並冷啟動 Android 系統語音辨識，系統引擎無法承接 `firstFrame` 且先前刻意關閉追問提示音，導致無提示且開頭 0.5–1.5 秒漏收。
+  - 點歌順序：查核 `jajafu/MusicCabin` 的 `VoiceSearchPolicy.kt` 發現其 `rankVoiceSearchSongs` 會濾除 YouTube Music 的 `Top result` 區段且未做歌名比對排序；小助手原將「歌手的歌名」送成「`歌手 歌名`」，與 MusicCabin 文件範例「`夜曲 周杰倫`」相反，歌手在前更易使 YouTube Music 後續列表偏重該歌手其他熱門曲（徹底根治仍需於 MusicCabin 端修正）。
+- **做法**：
+  - 系統語音辨識接管模式（`takesOverMicrophone == true`）進入 Follow Up 時，於等待 `audioResumeDelayMs` 期間並行釋放共用 `AudioRecord` 並呼叫 `asr.prepareSession()`，再直接交棒系統語音辨識、`setPlayReadyCue(true)`（就緒即播放與「我在」後相同的開始聆聽提示音）並以 `setWaitForSpeechTimeoutMs(followUpSeconds * 1000L)` 套用追問秒數上限；若無追問回傳空白則靜默回到 `IDLE_KWS`（`FOLLOW_UP_TIMEOUT`、不記 `ASR_NO_RESULT`），若有追問則輪換 `sessionId`、保留上下文並允許 `VoiceStateMachine` 由 `FOLLOW_UP → ROUTING`。
+  - 修正 `SystemSpeechRecognizerEngine.cancelActiveRequest()`：無進行中 `episode` 時不再銷毀 `prepareSession()` 預建的 `SpeechRecognizer`（`cancel()`／`close()` 仍一律銷毀並清 `episode`），讓狀態切換前預熱真正生效。
+  - 依同模型研究子 Agent 審查發現，抽取 `SystemSpeechRecognizerEngine.computeWatchdogWaitMs()`：未就緒前維持 `waitForSpeechMs` 冷啟動保護上限、單次 `latch.await` 夾於 `minOf(coldRemaining, waitForSpeechBudgetMs)`，確保預設 3 秒等較短 `followUpSeconds` 在延遲 `onReadyForSpeech` 後仍能精準到期，且長追問（如 30 秒）不拉長卡死逾時。
+  - `MusicCommandRouter.formatSearchQuery()` 將「歌手的歌名」轉為「`歌名 歌手`」（如 `梁靜茹的如果有一天` → `如果有一天 梁靜茹`、`伍佰的挪威的森林` → `挪威的森林 伍佰`）；若「的」前面僅 1 字（如 `我的未來不是夢`）或屬常見歌名首詞（如 `我們的愛`、`挪威的森林`）則保留原文不對調。
+- **邊界**：部分裝置的系統語音辨識內建約 5 秒無語音自動結束（`ERROR_SPEECH_TIMEOUT`／`ERROR_NO_MATCH`），若 `followUpSeconds` 設大於 5 秒且全程未講話，可能會提前自然結束追問回待喚醒；非接管模式（測試替身）維持原本本機 VAD 路徑。點歌順序調整可降低歌手名蓋過歌名之機率，但 MusicCabin 濾除 `Top result` 的根因仍需於 MusicCabin 端修正。
+- **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug` 通過（Debug／Release 單元測試各 300 項，新增 `SystemSpeechRecognizerWatchdogTest`、Follow Up 直接交棒／跨輪重置／暫停測試與 `MusicCommandRouterTest` 歌名歌手順序案例）；`app-arm64-v8a-debug.apk` SHA-256 `04A4A8A23927D41377F42F92879ECD9E75B8AB9E84805CE9A7DC9699FA4DC0A8`；MuMu `vmindex 0`（Android 15／API 35，arm64-v8a）覆蓋安裝（55→56）、冷啟動（`MainActivity` 前景、PID 存活、`logcat` 無致命錯誤）通過。實機 Follow Up 提示音聽感、追問首字收音完整性、長追問逾時表現與「歌手的歌名」實際點歌命中率**待真機驗收**。
+- 版號 `1.1.4`／`versionCode 56`（行為變更且交付三版本 APK）。

@@ -157,7 +157,7 @@ class VoiceOrchestratorTest {
     }
 
     @Test
-    fun `system recognizer follow up restores microphone then hands over again`() = runBlocking {
+    fun `system recognizer follow up hands over directly with ready cue and timeout`() = runBlocking {
         val engine = FakeTakeoverAsr(listOf("解釋天空的顏色", "那第二首呢"), gated = true)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val f = Fixture(
@@ -172,20 +172,24 @@ class VoiceOrchestratorTest {
             f.audio.feed(9, 0)
             awaitState(f, VoiceState.LISTENING)
             awaitBlocked(engine)
+            assertEquals(listOf(true), engine.readyCueHistory)
+            assertEquals(listOf<Long?>(null), engine.waitForSpeechTimeoutHistory)
             engine.release()
             awaitState(f, VoiceState.SPEAKING)
 
-            // 第一輪回答播完進入 Follow Up：麥克風先回來給本機 VAD 偵測追問。
+            // 第一輪回答播完進入 Follow Up：系統辨識直接接手麥克風、開啟提示音並套用 followUpSeconds。
             awaitState(f, VoiceState.FOLLOW_UP)
-            assertTrue(f.audio.running)
-            f.audio.feed(1, 2_000)
-            awaitState(f, VoiceState.LISTENING)
-            // 追問命中：再次交棒給系統引擎，收第二句。
             assertFalse(f.audio.running)
             awaitBlocked(engine)
+            assertTrue("進入追問視窗前應再次預熱系統辨識器", engine.prepareCalls >= 2)
+            assertEquals(listOf(true, true), engine.readyCueHistory)
+            assertEquals(listOf<Long?>(null, 3_000L), engine.waitForSpeechTimeoutHistory)
+
+            // 追問命中：系統引擎直接交第二句逐字稿並保留上一輪上下文，同時輪換 sessionId。
             engine.release()
             awaitState(f, VoiceState.SPEAKING)
             awaitRequests(f, 2)
+            assertNotEquals(f.provider.requests[0].requestId, f.provider.requests[1].requestId)
             assertEquals(
                 listOf("system", "user", "assistant", "user"),
                 f.provider.requests[1].messages.map { it.role },
@@ -194,6 +198,106 @@ class VoiceOrchestratorTest {
                 listOf("解釋天空的顏色", "回答。", "那第二首呢"),
                 f.provider.requests[1].messages.drop(1).map { it.content },
             )
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `system recognizer follow up blank result times out cleanly and next wake resets timeout`() = runBlocking {
+        val engine = FakeTakeoverAsr(listOf("解釋天空的顏色", "", "明天台北天氣"), gated = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(
+            scope,
+            chunks = flowOf(LlmChunk("回答。")),
+            customAsr = engine,
+            followUpSeconds = 4,
+        )
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            engine.release()
+            awaitState(f, VoiceState.FOLLOW_UP)
+            awaitBlocked(engine)
+            assertEquals(listOf<Long?>(null, 4_000L), engine.waitForSpeechTimeoutHistory)
+            // 使用者未追問：系統辨識回空白結果應自然結束追問並回待喚醒。
+            engine.release()
+            awaitState(f, VoiceState.IDLE_KWS)
+            assertTrue(f.audio.running)
+            assertEquals(1, f.provider.requests.size)
+
+            // 下一輪重新喚醒時，waitForSpeechTimeoutMs 必須重置回 null（引擎預設等待開口時間）。
+            f.audio.feed(9, 6_000)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            assertEquals(listOf<Long?>(null, 4_000L, null), engine.waitForSpeechTimeoutHistory)
+            assertEquals(listOf(true, true, true), engine.readyCueHistory)
+            engine.release()
+            awaitRequests(f, 2)
+            assertEquals(listOf("system", "user"), f.provider.requests[1].messages.map { it.role })
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `pause during system recognizer follow up cancels recognizer and resumes music`() = runBlocking {
+        val engine = FakeTakeoverAsr(listOf("解釋天空的顏色", "那第二首呢"), gated = true)
+        val resumed = CountDownLatch(1)
+        val music = FakeMusic(pauseResult = true, activeExternalMedia = true).apply {
+            onResume = { resumed.countDown() }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(
+            scope,
+            chunks = flowOf(LlmChunk("回答。")),
+            music = music,
+            customAsr = engine,
+            followUpSeconds = 5,
+        )
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            engine.release()
+            awaitState(f, VoiceState.FOLLOW_UP)
+            assertFalse(f.audio.running)
+            awaitBlocked(engine)
+            f.voice.pause()
+            awaitState(f, VoiceState.PAUSED)
+            assertFalse(f.audio.running)
+            assertTrue(engine.cancelCalls >= 1)
+            assertTrue("暫停追問後應恢復本輪暫停的音樂", resumed.await(2, TimeUnit.SECONDS))
+            assertEquals(1, music.resumeCalls)
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `cancel during system recognizer follow up releases microphone and returns to idle`() = runBlocking {
+        val engine = FakeTakeoverAsr(listOf("解釋天空的顏色", "那第二首呢"), gated = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(
+            scope,
+            chunks = flowOf(LlmChunk("回答。")),
+            customAsr = engine,
+            followUpSeconds = 5,
+        )
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            engine.release()
+            awaitState(f, VoiceState.FOLLOW_UP)
+            assertFalse(f.audio.running)
+            awaitBlocked(engine)
+            f.voice.cancelSession()
+            awaitState(f, VoiceState.IDLE_KWS)
+            assertTrue(f.audio.running)
+            assertEquals(1, f.provider.requests.size)
+            assertTrue(engine.cancelRequests >= 1)
         } finally { disposeBlocking(f, scope) }
     }
 
@@ -872,13 +976,28 @@ class VoiceOrchestratorTest {
             private set
         @Volatile var cancelRequests = 0
             private set
+        @Volatile var cancelCalls = 0
+            private set
         @Volatile var prepareCalls = 0
             private set
+        @Volatile private var nextPlayReadyCue = true
+        @Volatile private var nextWaitForSpeechTimeoutMs: Long? = null
+        val readyCueHistory = java.util.Collections.synchronizedList(mutableListOf<Boolean>())
+        val waitForSpeechTimeoutHistory = java.util.Collections.synchronizedList(mutableListOf<Long?>())
 
         override fun prepareSession() {
             prepareCalls += 1
         }
-        override fun beginSession() = Unit
+        override fun setPlayReadyCue(enabled: Boolean) {
+            nextPlayReadyCue = enabled
+        }
+        override fun setWaitForSpeechTimeoutMs(timeoutMs: Long?) {
+            nextWaitForSpeechTimeoutMs = timeoutMs
+        }
+        override fun beginSession() {
+            readyCueHistory += nextPlayReadyCue
+            waitForSpeechTimeoutHistory += nextWaitForSpeechTimeoutMs
+        }
         override fun accept(frame: AudioFrame): String? = null
         override fun finish(): AsrResult {
             val gate = synchronized(gateLock) {
@@ -906,7 +1025,10 @@ class VoiceOrchestratorTest {
             cancelRequests += 1
             release()
         }
-        override fun cancel() = cancelActiveRequest()
+        override fun cancel() {
+            cancelCalls += 1
+            release()
+        }
         override fun close() = Unit
     }
 
@@ -948,10 +1070,10 @@ class VoiceOrchestratorTest {
         private val activeExternalMedia: Boolean = true,
     ) : MusicActionExecutor {
         val commands = mutableListOf<MusicCommand>()
-        var pauseCalls = 0
-        var resumeCalls = 0
+        @Volatile var pauseCalls = 0
+        @Volatile var resumeCalls = 0
         /** 在恢復音樂的當下取樣，用來檢查 TTS 是否已經先被停止。 */
-        var onResume: () -> Unit = {}
+        @Volatile var onResume: () -> Unit = {}
         override fun hasActiveExternalMedia(): Boolean = activeExternalMedia
         override suspend fun execute(command: MusicCommand): MusicActionResult {
             commands += command
@@ -963,8 +1085,8 @@ class VoiceOrchestratorTest {
             return pauseResult
         }
         override suspend fun resumeAfterVoice(): Boolean {
-            onResume()
             resumeCalls++
+            onResume()
             return true
         }
         override suspend fun stopForClose() = false

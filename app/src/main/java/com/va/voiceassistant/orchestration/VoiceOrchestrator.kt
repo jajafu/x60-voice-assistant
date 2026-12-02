@@ -50,6 +50,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -290,6 +291,7 @@ class VoiceOrchestrator(
         runCatching {
             vad.reset()
             asr.setPlayReadyCue(firstFrame == null)
+            asr.setWaitForSpeechTimeoutMs(null)
             asr.beginSession()
             M1DiagnosticsRepository.setAsrModel(asr.modelId)
             if (takeover) {
@@ -370,12 +372,20 @@ class VoiceOrchestrator(
     }
 
     private suspend fun handleTranscriptReady(result: AsrResult) {
-        // 系統引擎沒有本機 VAD 端點，整句結果在 LISTENING 內一次拿到；本機引擎仍經 TRANSCRIBING。
-        if (machine.state != VoiceState.TRANSCRIBING && machine.state != VoiceState.LISTENING) return
+        // 系統引擎沒有本機 VAD 端點，整句結果在 LISTENING 或 FOLLOW_UP 內一次拿到；本機引擎仍經 TRANSCRIBING。
+        val fromFollowUp = machine.state == VoiceState.FOLLOW_UP
+        if (!fromFollowUp && machine.state != VoiceState.TRANSCRIBING && machine.state != VoiceState.LISTENING) return
         if (result.text.isBlank()) {
-            M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.ASR_NO_RESULT, "session=$sessionId")
-            returnToIdle(TransitionReason.USER_CANCEL)
+            if (fromFollowUp) {
+                returnToIdle(TransitionReason.FOLLOW_UP_TIMEOUT)
+            } else {
+                M1DiagnosticsRepository.recordSessionError(VoiceErrorCode.ASR_NO_RESULT, "session=$sessionId")
+                returnToIdle(TransitionReason.USER_CANCEL)
+            }
             return
+        }
+        if (fromFollowUp) {
+            sessionId = UUID.randomUUID().toString().replace("-", "").take(8)
         }
         val userText = convertText(result.text)
         lastUserText = userText
@@ -792,7 +802,21 @@ class VoiceOrchestrator(
 
     private suspend fun enterFollowUp() {
         stopAnswerWakeMonitoring()
-        delay(audioResumeDelayMs)
+        if (asr.takesOverMicrophone) {
+            // 系統語音辨識接管麥克風時，在等待殘音散去（audioResumeDelayMs）期間並行釋放共用麥克風並預建
+            // SpeechRecognizer，避免先用本機 VAD 等到開口才切系統辨識、導致追問開頭字詞漏收。
+            coroutineScope {
+                val prepJob = launch(Dispatchers.IO) {
+                    runCatching { if (audio.isRunning()) audio.stop() }
+                    if (!isActive) return@launch
+                    runCatching { asr.prepareSession() }
+                }
+                delay(audioResumeDelayMs)
+                prepJob.join()
+            }
+        } else {
+            delay(audioResumeDelayMs)
+        }
         try {
             if (musicExecutor?.pauseForVoice() == true && !keepMusicPausedAfterSession) {
                 resumeMusicAfterSession = true
@@ -801,6 +825,42 @@ class VoiceOrchestrator(
             throw cancelled
         } catch (_: Exception) {
             // Continue listening even if the selected player cannot be reached.
+        }
+        if (asr.takesOverMicrophone) {
+            val followUpTimeoutMs = FollowUpPolicy(settings.followUpSeconds).durationMs
+            runCatching {
+                vad.reset()
+                asr.setPlayReadyCue(true)
+                asr.setWaitForSpeechTimeoutMs(followUpTimeoutMs)
+                asr.beginSession()
+                M1DiagnosticsRepository.setAsrModel(asr.modelId)
+                if (audio.isRunning()) audio.stop()
+            }.onFailure {
+                val code = if (it is OutOfMemoryError) VoiceErrorCode.ASR_MODEL_OOM else VoiceErrorCode.ASR_INIT_FAILED
+                dispatch(Command.SessionFailed(code, it.javaClass.simpleName))
+                return
+            }
+            transition(VoiceState.FOLLOW_UP, TransitionReason.SPEECH_FINISHED)
+            stateJob = launchState { emit ->
+                try {
+                    val result = withContext(Dispatchers.IO) { asr.finish() }
+                    if (!isActive) return@launchState
+                    if (result.text.isBlank()) {
+                        emit(Command.FollowUpTimeout)
+                    } else {
+                        emit(Command.TranscriptReady(result))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: OutOfMemoryError) {
+                    if (isActive) emit(Command.SessionFailed(VoiceErrorCode.ASR_MODEL_OOM, error.javaClass.simpleName))
+                } catch (error: Throwable) {
+                    if (isActive) {
+                        emit(Command.SessionFailed(VoiceErrorCode.ASR_RUNTIME_FAILED, error.message ?: error.javaClass.simpleName))
+                    }
+                }
+            }
+            return
         }
         runCatching {
             vad.reset()

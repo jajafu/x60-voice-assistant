@@ -82,6 +82,7 @@ class VoiceStateMachine(initial: VoiceState = VoiceState.STOPPED) {
             )
             VoiceState.FOLLOW_UP -> setOf(
                 VoiceState.LISTENING,
+                VoiceState.ROUTING, // 系統語音辨識在追問視窗直接收整句並交逐字稿。
                 VoiceState.IDLE_KWS,
                 VoiceState.PAUSED,
                 VoiceState.RECOVERING,

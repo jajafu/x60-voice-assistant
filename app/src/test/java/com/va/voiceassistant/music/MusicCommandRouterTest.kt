@@ -19,7 +19,7 @@ class MusicCommandRouterTest {
 
     @Test fun `extracts a song request without sending it to the LLM`() {
         assertEquals(
-            MusicCommand.SearchAndPlay("周杰倫 晴天"),
+            MusicCommand.SearchAndPlay("晴天 周杰倫"),
             MusicCommandRouter.parse("請在 MusicCabin 播放周杰倫的晴天"),
         )
     }
@@ -44,8 +44,29 @@ class MusicCommandRouterTest {
             assertEquals(request, MusicCommand.SearchAndPlay("晴天"), MusicCommandRouter.parse(request))
         }
         assertEquals(
-            MusicCommand.SearchAndPlay("周杰倫 晴天"),
+            MusicCommand.SearchAndPlay("晴天 周杰倫"),
             MusicCommandRouter.parse("請幫我播放一下周杰倫的晴天"),
+        )
+        assertEquals(
+            MusicCommand.SearchAndPlay("如果有一天 梁靜茹"),
+            MusicCommandRouter.parse("我要聽梁靜茹的如果有一天"),
+        )
+        assertEquals(
+            MusicCommand.SearchAndPlay("挪威的森林 伍佰"),
+            MusicCommandRouter.parse("我要聽伍佰的挪威的森林"),
+        )
+        // 歌名本身包含「的」且前面不是歌手名時，必須保留原文不對調。
+        assertEquals(
+            MusicCommand.SearchAndPlay("我的未來不是夢"),
+            MusicCommandRouter.parse("我要聽我的未來不是夢"),
+        )
+        assertEquals(
+            MusicCommand.SearchAndPlay("我們的愛"),
+            MusicCommandRouter.parse("我要聽我們的愛"),
+        )
+        assertEquals(
+            MusicCommand.SearchAndPlay("挪威的森林"),
+            MusicCommandRouter.parse("我要聽挪威的森林"),
         )
     }
 
@@ -95,7 +116,7 @@ class MusicCommandRouterTest {
         assertEquals(MusicCommand.PlayArtist("周杰倫"), MusicCommandRouter.parse("放周杰倫的歌"))
         assertEquals(MusicCommand.PlayArtist("周杰倫"), MusicCommandRouter.parse("請播放周杰倫的歌曲"))
         assertEquals(
-            MusicCommand.SearchAndPlay("周杰倫 晴天"),
+            MusicCommand.SearchAndPlay("晴天 周杰倫"),
             MusicCommandRouter.parse("播放周杰倫的晴天"),
         )
         assertEquals(MusicCommand.PlayFavorites, MusicCommandRouter.parse("播放喜歡的歌"))

@@ -17,8 +17,13 @@ interface SpeechRecognizerEngine : AutoCloseable {
      */
     fun prepareSession() = Unit
     fun beginSession()
-    /** 控制本輪聆聽就緒時是否播放提示音（Follow Up 使用者已開口時應抑制，避免疊音）。 */
+    /** 控制本輪聆聽就緒時是否播放提示音（非接管模式 Follow Up 使用者已開口時抑制，避免疊音）。 */
     fun setPlayReadyCue(enabled: Boolean) = Unit
+    /**
+     * 設定下一輪等待使用者開口的逾時上限（毫秒）；傳入 `null` 恢復引擎預設值。
+     * 系統語音辨識直接接手 Follow Up 視窗時，會以此套用使用者設定的 `followUpSeconds`。
+     */
+    fun setWaitForSpeechTimeoutMs(timeoutMs: Long?) = Unit
     fun accept(frame: AudioFrame): String?
     fun finish(): AsrResult
     /** Cancels only an in-flight blocking request, without interrupting native decode. */

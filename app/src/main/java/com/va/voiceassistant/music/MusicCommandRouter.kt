@@ -69,6 +69,20 @@ object MusicCommandRouter {
         "放一首", "放首", "來一首", "来一首", "來首", "来首",
         "播放", "撥放", "拨放", "播", "放", "聽", "听",
     )
+    /** 常見以「詞＋的＋歌名」開頭的歌名首詞（非歌手名），遇到時保留「的」且不對調。 */
+    private val nonArtistTitlePrefixes = setOf(
+        "我們", "我们", "你們", "你们", "妳們", "他們", "他们", "她們", "她们", "它們", "它们",
+        "大家", "自己", "別人", "别人",
+        "親愛", "亲爱", "心愛", "心爱", "最愛", "最爱", "可愛", "可爱",
+        "最初", "最後", "最后", "最美", "最長", "最长", "最好", "最大", "最小",
+        "黑色", "白色", "藍色", "蓝色", "紅色", "红色", "金色", "銀色", "银色", "粉紅", "粉红",
+        "愛情", "爱情", "寂寞", "孤單", "孤单", "溫柔", "温柔", "幸福", "快樂", "快乐",
+        "美麗", "美丽", "永遠", "永远", "曾經", "曾经", "遺失", "遗失", "遙遠", "遥远",
+        "挪威", "台北", "臺北", "北京", "東京", "东京", "巴黎",
+        "世界", "時間", "时间", "生命", "回憶", "回忆", "記憶", "记忆", "青春",
+        "夏天", "冬天", "秋天", "春天",
+        "輕輕", "轻轻", "靜靜", "静静", "慢慢", "悄悄", "偷偷", "默默", "傻傻", "遠遠", "远远", "深深", "甜甜",
+    )
 
     fun parse(transcript: String, selectedAppName: String = "MusicCabin"): MusicCommand? {
         val phrase = transcript.trim().replace(punctuation, "").replace(politePrefix, "").trim()
@@ -136,7 +150,23 @@ object MusicCommandRouter {
         if (query.length !in 2..100 || query.contains("怎麼") || query.contains("怎么") ||
             query.contains("為什麼") || query.contains("为什么")
         ) return null
-        return MusicCommand.SearchAndPlay(query.replaceFirst("的", " ").trim())
+        return MusicCommand.SearchAndPlay(formatSearchQuery(query))
+    }
+
+    /**
+     * 將「歌手的歌名」轉為「歌名 歌手」（對齊 MusicCabin `play_query` 範例 `"夜曲 周杰倫"`），
+     * 降低歌手名排在前面時被 YouTube Music 導向該歌手其他熱門曲的機率。
+     * 若「的」前面只有 1 字（如「我的未來不是夢」）或屬常見歌名開頭詞（如「我們的愛」「挪威的森林」），
+     * 則視為歌名本身的一部分，保留原文不對調。
+     */
+    private fun formatSearchQuery(rawQuery: String): String {
+        val separatorIndex = rawQuery.indexOf('的')
+        if (separatorIndex < 0) return rawQuery.trim()
+        val before = rawQuery.substring(0, separatorIndex).trim()
+        val after = rawQuery.substring(separatorIndex + 1).trim()
+        if (after.isEmpty()) return before.ifEmpty { rawQuery.trim() }
+        val looksLikeArtist = before.length in 2..20 && before !in nonArtistTitlePrefixes
+        return if (looksLikeArtist) "$after $before" else rawQuery.trim()
     }
 
     /**

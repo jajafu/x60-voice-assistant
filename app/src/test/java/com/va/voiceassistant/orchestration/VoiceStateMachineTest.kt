@@ -46,4 +46,10 @@ class VoiceStateMachineTest {
         // 系統引擎沒有本機 VAD 端點，整句結果從 LISTENING 直接交給 ROUTING。
         assertTrue(VoiceState.ROUTING in VoiceStateMachine.allowedTargets(VoiceState.LISTENING))
     }
+
+    @Test
+    fun `system recognizer delivers transcript straight from follow up`() {
+        // 系統引擎直接接手追問視窗，整句結果從 FOLLOW_UP 直接交給 ROUTING。
+        assertTrue(VoiceState.ROUTING in VoiceStateMachine.allowedTargets(VoiceState.FOLLOW_UP))
+    }
 }
