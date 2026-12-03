@@ -298,3 +298,26 @@
 - **邊界**：部分裝置的系統語音辨識內建約 5 秒無語音自動結束（`ERROR_SPEECH_TIMEOUT`／`ERROR_NO_MATCH`），若 `followUpSeconds` 設大於 5 秒且全程未講話，可能會提前自然結束追問回待喚醒；非接管模式（測試替身）維持原本本機 VAD 路徑。點歌順序調整可降低歌手名蓋過歌名之機率，但 MusicCabin 濾除 `Top result` 的根因仍需於 MusicCabin 端修正。
 - **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug` 通過（Debug／Release 單元測試各 300 項，新增 `SystemSpeechRecognizerWatchdogTest`、Follow Up 直接交棒／跨輪重置／暫停測試與 `MusicCommandRouterTest` 歌名歌手順序案例）；`app-arm64-v8a-debug.apk` SHA-256 `04A4A8A23927D41377F42F92879ECD9E75B8AB9E84805CE9A7DC9699FA4DC0A8`；MuMu `vmindex 0`（Android 15／API 35，arm64-v8a）覆蓋安裝（55→56）、冷啟動（`MainActivity` 前景、PID 存活、`logcat` 無致命錯誤）通過。實機 Follow Up 提示音聽感、追問首字收音完整性、長追問逾時表現與「歌手的歌名」實際點歌命中率**待真機驗收**。
 - 版號 `1.1.4`／`versionCode 56`（行為變更且交付三版本 APK）。
+
+## 1.1.5（2026-12-03，task/live-info-tools，使用者核准：系統時間注入與免申請即時新聞／天氣查詢）
+
+- **背景**：使用者實測接上 Agnes AI 後詢問今天日期、上網查昨日新聞與查系統日期時，模型均回覆不知道或無法上網。根因為一般問答僅送靜態 `systemInstruction` 與純文字 `messages`，未注入裝置日期／時間，也未實作 OpenAI 相容 Tool Calling 或外部查詢工具。
+- **使用者核准範圍（對話確認）**：
+  - 採「零申請、裝了就能用」方案：每次一般問答於 system prompt 動態注入手機日期／星期／時間／時區（不另做本機日期／時間 Router），並預設永遠開啟免費即時新聞（Google News RSS）與天氣（Open-Meteo）工具，**不新增設定開關、不設預設城市、不新增 Android 定位權限**。
+  - 詢問天氣時若未指定地點，直接讓模型回覆無法取得城市／不知道地點，由使用者再直接告知城市（例如「台灣台北」）。
+- **做法**：
+  - 新增 `SystemPromptBuilder`：`VoiceOrchestrator.startLlmThinking()` 送出一般問答前，自動附加裝置當下 `yyyy-MM-dd HH:mm（星期X），時區 ...（UTC±HH:mm）` 與即時工具使用／缺地點指引；`healthCheck()` 與 `LlmTranscriptCorrector` 不受影響。
+  - 擴充 `LlmProvider`／`OpenAiCompatibleLlmProvider`：支援 OpenAI 相容 `tools`／`tool_choice: "auto"` 與串流（`delta.tool_calls`）／非串流（`message.tool_calls`）工具呼叫迴圈（上限 2 輪、每輪最多 4 個呼叫），兼容重複 `function.name` 無 `id` 與 `arguments` 為 JSON Object 的相容閘道變體；若端點於首輪以 HTTP 400 拒絕 `tools` 則自動降級為純文字請求重送。
+  - 新增 `com.va.voiceassistant.liveinfo`（`CancellableHttp`、`GoogleNewsRssClient`、`OpenMeteoWeatherClient`、`LiveInfoToolExecutor`）：
+    - `search_news`：向 Google News 繁中台灣 RSS（`/rss/search` 與頭條 `/rss`）查詢，轉換發佈時間為裝置時區、去除重複標題摘要與 HTML 標籤、內建 XXE 防護與 UTF-8 BOM 處理；指定天數查無結果時自動放寬重查一次。
+    - `get_weather`：先檢查空白／模糊地點（「目前位置」「這裡」等）直接回報缺地點不連網；針對「台灣台北」「台中市」等自動拆解國名與行政區尾字後呼叫 Open-Meteo Geocoding + Forecast，將 WMO 天氣代碼轉為繁中口語摘要。
+    - `LiveInfoToolExecutor` 採可取消 OkHttp 呼叫（回應上限 512 KiB、逾時 6–10 秒），由 `VoiceForegroundService` 建立並於 `VoiceOrchestrator.close()` 一併釋放。
+  - 同步更新 `docs/ARCHITECTURE.md` 與 `docs/privacy.md`。
+- **審查與修正**：由同模型研究子代理依 `.agents/skills/review-changes/SKILL.md` 審查（非跨模型獨立審查），補齊非基本型別 JSON 參數防呆、串流重複 `function.name` 且無 `id` 防重複拼接、`arguments` 為 JSON Object 相容、UTF-8 BOM／靜默 XML `ErrorHandler`／全形逗號與缺氣象欄位提示，並新增對應測試。
+- **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug` 通過（Debug／Release 單元測試各 318 項、0 失敗 0 跳過，新增 `SystemPromptBuilderTest`、`GoogleNewsRssClientTest`、`OpenMeteoWeatherClientTest`、`LiveInfoToolExecutorTest` 與串流／非串流／400 降級 tool calling 測試）；Debug APK SHA-256：
+  - `app-arm64-v8a-debug.apk`（45.15 MB）：`C3C23626D563A658B4B40BD2C26C3FC1EB339AFA68FF0801E693B0463AF2D3DF`
+  - `app-armeabi-v7a-debug.apk`（37.29 MB）：`35744FA417DD42FCCB5F7A718B38811F52132FD1C79CBFF05BA9DB2FC2B603B9`
+  - `app-universal-debug.apk`（63.12 MB）：`7B359E843B5AB25426D83EE2632F3430F11A7E26974FD9E0CAA489CEBED115B1`
+  - MuMu `vmindex 0`（Android 15.0，ABI `x86_64,arm64-v8a,x86`）覆蓋安裝 `app-arm64-v8a-debug.apk`（56→57，`versionName=1.1.5`）、冷啟動（`MainActivity` 前景、PID 36587 存活、`logcat` 無 App 致命錯誤）通過。
+  - **待真機驗收**：真實 Agnes AI（`agnes-3.0-flash`）的串流 `tool_calls` 觸發與語音回覆品質、真機網路連往 Google News RSS／Open-Meteo 的即時回應速度、未指定天氣地點的追問互動，以及 R8 Release 建置實測。
+- 版號 `1.1.5`／`versionCode 57`（行為變更且交付新 APK；Preview／部署不適用）。

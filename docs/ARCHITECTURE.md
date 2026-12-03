@@ -6,7 +6,7 @@
 
 Android Activity 管理設定與顯示，使用者啟動的 microphone foreground service 持有音訊與生命週期；`VoiceOrchestrator` 統一狀態切換，啟動時探測系統語音辨識（存在且支援中文）並直接使用；1.0.16 起移除下載式 X-ASR 後備，系統辨識不可用時服務啟動失敗並說明原因。辨識文字優先送本機音樂（含音樂 App 自己的音量）／提醒／導航指令，再將一般問答送使用者設定的 OpenAI 相容服務，按句交給系統 TTS。設定與提醒留在裝置。
 
-主要技術：Kotlin、Jetpack Compose／Material 3、Android Gradle Plugin、Coroutines、sherpa-onnx、OkHttp、DataStore、Android Keystore、Media3；單一 Android `app` 模組，compile SDK 36、target SDK 35、最低 SDK 26；1.1.3 起透過 Gradle ABI Splits 產出 `arm64-v8a`、`armeabi-v7a` 與 `universal` 三個 APK（Release 啟用 R8 縮減與資源壓縮，並排除 JNI 未相依的 `libsherpa-onnx-c-api.so`／`cxx-api.so`）。目前產品版號為 `1.1.4`／`versionCode 56`，依 `app/build.gradle.kts` 查證。
+主要技術：Kotlin、Jetpack Compose／Material 3、Android Gradle Plugin、Coroutines、sherpa-onnx、OkHttp、DataStore、Android Keystore、Media3；單一 Android `app` 模組，compile SDK 36、target SDK 35、最低 SDK 26；1.1.3 起透過 Gradle ABI Splits 產出 `arm64-v8a`、`armeabi-v7a` 與 `universal` 三個 APK（Release 啟用 R8 縮減與資源壓縮，並排除 JNI 未相依的 `libsherpa-onnx-c-api.so`／`cxx-api.so`）。目前產品版號為 `1.1.5`／`versionCode 57`，依 `app/build.gradle.kts` 查證。
 
 `VoiceForegroundService` 擁有語音服務生命週期與資源；`AudioCaptureEngine` 建立唯一 `AudioRecord`，以 16 kHz／mono／PCM16／20 ms frame 送入有界佇列。`VoiceOrchestrator` 是唯一狀態切換者，將喚醒後語音交給 VAD／ASR；本機 `MusicCommandRouter`、`MusicVolumeCommandRouter`、`NavigationCommandRouter` 與 `ReminderCommandRouter` 優先處理明確指令，一般問答才走 `OpenAiCompatibleLlmProvider` 的 SSE，完整句送 TTS，結束後可進 Follow Up。實際分支、失敗與恢復策略依程式碼及 `docs/decision-log.md`。
 
@@ -27,7 +27,7 @@ Android Activity 管理設定與顯示，使用者啟動的 microphone foregroun
 - `kws/`、`vad/`、`asr/`、`model/`：本機語音偵測、系統辨識探測與引擎（`SystemSpeechRecognizer*`）、VAD 資產 SHA256 驗證。
 - `music/`、`reminder/`：媒體操作與本機提醒路由、執行與排程。`MusicVolumeCommandRouter` 在本機解析「聲音大一點」「音量調到 80」「現在音量多少」，交給音樂 App 的公開語音通道（`volume_up`／`volume_down`／`volume_set`／`volume_get`）調整 App 自己的音量；不改手機系統媒體音量。
 - `navigation/`：語音導航的本機指令解析、地圖 App 目錄與路線預覽啟動。只開啟使用者選定的地圖 App 到路線預覽頁，最後的開始導航由使用者點擊。1.0.17 起說導航時一律直接嘗試開啟（不論小助手是否在前景）；背景且未取得「顯示在其他應用程式上層」權限、系統又執行背景啟動限制時，回話附授權指引，常駐通知的「開啟地圖」按鈕只當最後備案。
-- `llm/`、`tts/`：可設定的 OpenAI 相容 SSE 用戶端與 Android 語音輸出。
+- `llm/`、`liveinfo/`、`tts/`：可設定的 OpenAI 相容 SSE 用戶端（1.1.5 起支援 `tools`／`tool_calls`、HTTP 400 自動退回純文字與每次對話注入裝置日期／時間／時區）、免金鑰即時查詢工具（Google News RSS `search_news` 與 Open-Meteo `get_weather`，不索取定位權限、未指定城市時回報缺少地點）與 Android 語音輸出。
 - `data/`、`security/`、`diagnostics/`：DataStore 設定、Keystore 密鑰、有限且遮罩的診斷。
 - `app/src/test/`、`app/src/androidTest/`、`docs/test-reports/`：單元測試、裝置測試與真機紀錄。
 - `scripts/`、`docs/model-packs.md`：模型資產準備及來源／授權資訊。
@@ -41,7 +41,7 @@ Android Activity 管理設定與顯示，使用者啟動的 microphone foregroun
 - 16 kHz PCM frame 保持在記憶體的 50-frame 有界佇列；逐字稿、回覆與近期對話預設只在 process 記憶體，不寫入診斷匯出。
 - 非敏感設定使用 DataStore；API Key 由 Android Keystore AES-GCM 加密；提醒由裝置內儲存與 Android alarm 排程，重開機或時間變動後補排程。
 - 辨識引擎選擇（1.0.16 起）：只使用系統語音辨識（啟動時探測存在且支援中文；系統引擎自己出麥收音，聆聽期間共用 AudioRecord 先停用），探測明說不可用即啟動失敗（`ASR_INIT_FAILED`／`system-asr-unavailable:*`），不再有本機模型後備。KWS／VAD 模型本機執行並內建 APK。App 啟動時另檢查主倉庫（已開源）的 GitHub Release 是否有新版本；1.1.3 起更新器依裝置 `Build.SUPPORTED_ABIS` 優先挑選同位元 APK（找不到才退回 `universal` 或舊版單一 APK）；自動檢查沿用兩小時記憶體快取（1.0.14 起快取存的是「過濾後」的結果：已安裝最新版時快取 `null`，快取命中不會把相同版本再報成更新），設定頁可手動強制檢查。更新 APK 以版本標籤分開暫存，下載中斷後以 HTTP Range 續傳並重試（1.0.14 修正暫存清理誤刪當前版本續傳檔的問題），下載完成後由 App 內按鈕叫起系統安裝（安裝會重啟程序，無法自己清檔；1.0.14 起依檔名標籤與已安裝版本比對，清除已安裝版本的暫存 APK 與續傳檔，較新版本檔一律保留）。模型 binary 不進 Git。
-- 一般問答由使用者在 App 設定的 OpenAI 相容 HTTPS endpoint 處理，1.1.3 起全新安裝預設填入 Agnes AI（`https://apihub.agnes-ai.com/v1`、`agnes-3.0-flash`）並提供 App 內申請教學頁與一鍵套用，仍需使用者自行輸入 API Key 並驗證連線後才會啟用。未提供對應 API Key 時不能宣稱真實 Provider 已驗收。
+- 一般問答由使用者在 App 設定的 OpenAI 相容 HTTPS endpoint 處理，1.1.3 起全新安裝預設填入 Agnes AI（`https://apihub.agnes-ai.com/v1`、`agnes-3.0-flash`）並提供 App 內申請教學頁與一鍵套用，仍需使用者自行輸入 API Key 並驗證連線後才會啟用。1.1.5 起一般問答會於 system prompt 動態附上裝置目前日期／時間／時區，並預設提供免申請 API Key 的即時新聞（`https://news.google.com/rss`／`/rss/search`）與天氣（`https://geocoding-api.open-meteo.com`、`https://api.open-meteo.com`）Tool Calling；若端點不支援 `tools` 回 HTTP 400 則自動降級為純文字請求。未提供對應 API Key 時不能宣稱真實 Provider 已驗收。
 - 選定的播放器以 Android 媒體服務／MediaSession 控制；MusicCabin 走公開語音通道（有序廣播），收藏與循環改由音樂 App 的隱私開關管，不再要求小助手的通知存取。App 內音量也走同一通道（`volume_*`），不是系統媒體音量。通知存取只留給車機 fallback（實際在播的是另一台時暫停）。
 - 語音導航以 Intent 開啟使用者選定的地圖 App 到路線預覽頁，不查詢任何雲端地理編碼服務。
 

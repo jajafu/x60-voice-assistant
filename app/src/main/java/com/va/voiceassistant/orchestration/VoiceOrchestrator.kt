@@ -19,6 +19,8 @@ import com.va.voiceassistant.llm.TranscriptCorrector
 import com.va.voiceassistant.llm.LlmErrorCode
 import com.va.voiceassistant.llm.LlmException
 import com.va.voiceassistant.llm.LlmProvider
+import com.va.voiceassistant.llm.LlmToolExecutor
+import com.va.voiceassistant.llm.SystemPromptBuilder
 import com.va.voiceassistant.music.MusicActionExecutor
 import com.va.voiceassistant.music.MusicActionResult
 import com.va.voiceassistant.music.MusicCommand
@@ -61,6 +63,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.withContext
 import java.io.Closeable
+import java.time.ZonedDateTime
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -76,6 +79,7 @@ class VoiceOrchestrator(
     private val convertText: (String) -> String = TraditionalChineseConverter()::convert,
     private val settings: AssistantSettings = AssistantSettings(),
     private val llm: LlmProvider? = null,
+    private val llmToolExecutor: LlmToolExecutor? = null,
     private val musicExecutor: MusicActionExecutor? = null,
     private val reminderExecutor: ReminderActionExecutor? = null,
     private val alarmExecutor: AlarmActionExecutor? = null,
@@ -89,6 +93,7 @@ class VoiceOrchestrator(
     speechOutput: SpeechOutputEngine? = null,
     private val speechOutputFactory: (suspend () -> SpeechOutputEngine?)? = null,
     private val clock: MonotonicClock = AndroidMonotonicClock,
+    private val nowProvider: () -> ZonedDateTime = ZonedDateTime::now,
     private val audioResumeDelayMs: Long = 300,
 ) : Closeable {
     private val runtimeJob = SupervisorJob(scope.coroutineContext[Job])
@@ -497,12 +502,18 @@ class VoiceOrchestrator(
             ttsRecoveryAttempted = false
             var sessionHeld = false
             try {
+                val systemInstruction = SystemPromptBuilder.build(
+                    baseInstruction = settings.systemInstruction,
+                    now = nowProvider(),
+                    includeLiveToolsGuidance = llmToolExecutor != null && llmToolExecutor.definitions.isNotEmpty(),
+                )
                 val chunks = provider.streamChat(
                     ChatRequest(
-                        messages = history.messages(settings.systemInstruction, effectiveText),
+                        messages = history.messages(systemInstruction, effectiveText),
                         maxOutputTokens = settings.maxOutputTokens,
                         temperature = settings.temperature,
                         requestId = sessionId,
+                        toolExecutor = llmToolExecutor,
                     ),
                 ).map { chunk ->
                     if (firstTokenMs == null) firstTokenMs = clock.elapsedRealtimeMs() - started
@@ -1114,6 +1125,7 @@ class VoiceOrchestrator(
                 runCatching { kws.close() }
                 runCatching { acknowledgementPlayer.release() }
                 runCatching { llm?.close() }
+                runCatching { (llmToolExecutor as? AutoCloseable)?.close() }
                 runCatching { speechOutput?.close() }
                 closedSignal.complete(Unit)
             }

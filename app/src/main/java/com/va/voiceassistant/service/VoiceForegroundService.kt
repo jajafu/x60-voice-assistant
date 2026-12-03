@@ -25,6 +25,7 @@ import com.va.voiceassistant.audio.WakeAcknowledgementPlayer
 import com.va.voiceassistant.diagnostics.M1DiagnosticsRepository
 import com.va.voiceassistant.diagnostics.VoiceErrorCode
 import com.va.voiceassistant.data.SettingsRepository
+import com.va.voiceassistant.liveinfo.LiveInfoToolExecutor
 import com.va.voiceassistant.llm.OpenAiCompatibleLlmProvider
 import com.va.voiceassistant.llm.LlmTranscriptCorrector
 import com.va.voiceassistant.music.MusicCabinController
@@ -303,6 +304,7 @@ class VoiceForegroundService : Service() {
                 convertText = TraditionalChineseConverter()::convert,
                 settings = settings,
                 llm = llmProvider,
+                llmToolExecutor = if (llmProvider != null) LiveInfoToolExecutor() else null,
                 musicExecutor = if (
                     settings.musicPackageName.isNotBlank() && settings.musicServiceName.isNotBlank()
                 ) {

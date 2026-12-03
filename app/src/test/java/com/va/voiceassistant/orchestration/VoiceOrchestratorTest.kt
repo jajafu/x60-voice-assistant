@@ -15,8 +15,12 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
 import org.junit.Assert.*
 import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class VoiceOrchestratorTest {
@@ -851,6 +855,43 @@ class VoiceOrchestratorTest {
         withContext(Dispatchers.IO) { withTimeout(5_000) { f.voice.awaitClosed() } }
     }
 
+    @Test
+    fun `injects current device time and tool executor into llm chat request and closes tool executor`() = runTest {
+        var toolClosed = false
+        val toolExecutor = object : LlmToolExecutor, AutoCloseable {
+            override val definitions = listOf(
+                ToolDefinition(
+                    name = "get_weather",
+                    description = "weather",
+                    parameters = buildJsonObject { put("type", "object") },
+                ),
+            )
+            override suspend fun execute(call: ToolCall): String = "ok"
+            override fun close() { toolClosed = true }
+        }
+        val fixedNow = ZonedDateTime.of(2026, 12, 3, 8, 30, 0, 0, ZoneId.of("Asia/Taipei"))
+        val f = Fixture(
+            backgroundScope,
+            text = "今天幾月幾號",
+            toolExecutor = toolExecutor,
+            nowProvider = { fixedNow },
+        )
+        try {
+            startListening(f)
+            f.utterance()
+            runCurrent()
+            val req = f.provider.requests.single()
+            assertEquals(toolExecutor, req.toolExecutor)
+            val systemPrompt = req.messages.first().content
+            assertTrue(systemPrompt.contains("2026-12-03 08:30（星期四）"))
+            assertTrue(systemPrompt.contains("Asia/Taipei"))
+            assertTrue(systemPrompt.contains("get_weather"))
+        } finally {
+            dispose(f)
+        }
+        assertTrue("VoiceOrchestrator.close 應一併釋放 toolExecutor", toolClosed)
+    }
+
     private class Fixture(
         scope: CoroutineScope,
         text: String = "解釋天空的顏色",
@@ -861,6 +902,8 @@ class VoiceOrchestratorTest {
         corrector: TranscriptCorrector? = null,
         customAsr: SpeechRecognizerEngine? = null,
         bargeInEnabled: Boolean = true,
+        toolExecutor: LlmToolExecutor? = null,
+        nowProvider: () -> ZonedDateTime = ZonedDateTime::now,
     ) {
         val audio = FakeAudio()
         val output = FakeOutput()
@@ -898,10 +941,12 @@ class VoiceOrchestratorTest {
                 bargeInEnabled = bargeInEnabled,
             ),
             llm = provider,
+            llmToolExecutor = toolExecutor,
             musicExecutor = music,
             transcriptCorrector = corrector,
             speechOutput = output,
             clock = MonotonicClock { audio.now },
+            nowProvider = nowProvider,
             audioResumeDelayMs = 0,
         )
 

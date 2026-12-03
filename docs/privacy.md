@@ -5,7 +5,7 @@
 - `AudioRecord` 的 PCM16 frame 先進入記憶體中的 50-frame 有界 queue。音訊不寫入檔案、資料庫、Logcat 或診斷記錄。
 - 辨識引擎選擇（1.0.16 起）：只使用系統語音辨識（啟動時探測），不再有本機模型後備。
 - 系統語音辨識：系統服務自己開麥收音，語音與辨識結果由該系統服務處理，是否上傳／以何雲端處理依各裝置廠商服務而定，不受本 App 控制。
-- 本機指令路由優先處理辨識文字，未命中的一般問答才會送到使用者自行設定的 OpenAI-compatible HTTPS Provider；本機 PCM、keyword audio 與診斷不會上傳。
+- 本機指令路由優先處理辨識文字，未命中的一般問答才會送到使用者自行設定的 OpenAI-compatible HTTPS Provider（請求中的 system prompt 會附上裝置當下日期、星期、時間與時區）；當模型主動呼叫內建免費查詢工具時，僅會將搜尋關鍵字送往 Google News RSS（`news.google.com`）或將使用者口述的城市名稱送往 Open-Meteo（`geocoding-api.open-meteo.com`、`api.open-meteo.com`），兩者均走 HTTPS、不需額外 API Key，且 App 不索取 GPS／定位權限（未提供城市時直接回報無法取得地點）。本機 PCM、keyword audio 與診斷不會上傳。
 - 喚醒詞偵測與 VAD 永遠在本機。系統語音辨識路徑的語音去向依各裝置系統服務決定（見上）。
 - 音樂播放請求若進入 LLM 且回覆表示無法播放，App 會在本機檢查回覆中的歌手或歌曲名稱並嘗試交給已選音樂 App；不會為此另外發送 LLM 請求。
 - LLM API Key 使用 Android Keystore 不可匯出 AES-GCM key 加密；App Private Storage 只含 version、alias、IV 與 ciphertext。

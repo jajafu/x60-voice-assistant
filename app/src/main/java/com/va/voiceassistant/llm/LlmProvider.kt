@@ -1,14 +1,39 @@
 package com.va.voiceassistant.llm
 
 import kotlinx.coroutines.flow.Flow
+import kotlinx.serialization.json.JsonObject
 
-data class ChatMessage(val role: String, val content: String)
+data class ToolDefinition(
+    val name: String,
+    val description: String,
+    val parameters: JsonObject,
+)
+
+data class ToolCall(
+    val id: String,
+    val name: String,
+    val argumentsJson: String,
+)
+
+interface LlmToolExecutor {
+    val definitions: List<ToolDefinition>
+    suspend fun execute(call: ToolCall): String
+}
+
+data class ChatMessage(
+    val role: String,
+    val content: String = "",
+    val toolCalls: List<ToolCall> = emptyList(),
+    val toolCallId: String? = null,
+    val name: String? = null,
+)
 
 data class ChatRequest(
     val messages: List<ChatMessage>,
     val maxOutputTokens: Int,
     val temperature: Double,
     val requestId: String,
+    val toolExecutor: LlmToolExecutor? = null,
 )
 
 data class LlmChunk(val text: String)
