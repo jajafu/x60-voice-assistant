@@ -4,6 +4,8 @@ data class AssistantSettings(
     val autoStartListening: Boolean = false,
     val wakePhrase: String = DEFAULT_WAKE_PHRASE,
     val wakeAcknowledgement: String = DEFAULT_WAKE_ACKNOWLEDGEMENT,
+    val wakeAudioSource: String = DEFAULT_WAKE_AUDIO_SOURCE,
+    val wakeSoftwareAgcEnabled: Boolean = DEFAULT_WAKE_SOFTWARE_AGC_ENABLED,
     val baseUrl: String = DEFAULT_LLM_BASE_URL,
     val model: String = DEFAULT_LLM_MODEL,
     val endpoint: String = DEFAULT_LLM_ENDPOINT,
@@ -38,11 +40,24 @@ data class AssistantSettings(
     val scheduleStartMinutes: Int = DEFAULT_SCHEDULE_START_MINUTES,
     val scheduleStopMinutes: Int = DEFAULT_SCHEDULE_STOP_MINUTES,
 ) {
+    val wakePhrases: List<String>
+        get() = parseWakePhrases(wakePhrase).ifEmpty { listOf(DEFAULT_WAKE_PHRASE) }
+
+    val primaryWakePhrase: String
+        get() = wakePhrases.first()
+
     fun normalized(): AssistantSettings = copy(
-        wakePhrase = wakePhrase.trim().ifBlank { DEFAULT_WAKE_PHRASE }.take(MAX_WAKE_PHRASE_LENGTH),
+        wakePhrase = normalizeWakePhrase(wakePhrase),
         wakeAcknowledgement = wakeAcknowledgement.trim()
             .ifBlank { DEFAULT_WAKE_ACKNOWLEDGEMENT }
             .take(MAX_WAKE_ACKNOWLEDGEMENT_LENGTH),
+        wakeAudioSource = when (wakeAudioSource) {
+            WAKE_AUDIO_SOURCE_MIC,
+            WAKE_AUDIO_SOURCE_VOICE_RECOGNITION,
+            WAKE_AUDIO_SOURCE_UNPROCESSED,
+            -> wakeAudioSource
+            else -> DEFAULT_WAKE_AUDIO_SOURCE
+        },
         temperature = temperature.coerceIn(TEMPERATURE_RANGE),
         maxOutputTokens = maxOutputTokens.coerceIn(MAX_OUTPUT_TOKENS_RANGE),
         connectTimeoutSeconds = connectTimeoutSeconds.coerceIn(CONNECT_TIMEOUT_SECONDS_RANGE),
@@ -75,8 +90,33 @@ data class AssistantSettings(
     companion object {
         const val DEFAULT_WAKE_PHRASE = "小助手"
         const val MAX_WAKE_PHRASE_LENGTH = 8
+        const val MAX_WAKE_PHRASE_COUNT = 5
+        const val WAKE_PHRASE_SEPARATOR = "、"
+        private val WAKE_PHRASE_SPLIT_REGEX = Regex("[、,，/／;；\\s]+")
+
+        fun parseWakePhrases(raw: String): List<String> = raw
+            .split(WAKE_PHRASE_SPLIT_REGEX)
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        fun normalizeWakePhrase(raw: String): String {
+            val phrases = parseWakePhrases(raw)
+                .map { it.take(MAX_WAKE_PHRASE_LENGTH) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(MAX_WAKE_PHRASE_COUNT)
+            return if (phrases.isEmpty()) DEFAULT_WAKE_PHRASE else phrases.joinToString(WAKE_PHRASE_SEPARATOR)
+        }
         const val DEFAULT_WAKE_ACKNOWLEDGEMENT = "我在"
         const val MAX_WAKE_ACKNOWLEDGEMENT_LENGTH = 20
+        const val WAKE_AUDIO_SOURCE_MIC = "MIC"
+        const val WAKE_AUDIO_SOURCE_VOICE_RECOGNITION = "VOICE_RECOGNITION"
+        const val WAKE_AUDIO_SOURCE_UNPROCESSED = "UNPROCESSED"
+        /** 喚醒階段預設使用一般麥克風，較符合遠場收音需求；裝置初始化失敗會自動回退。 */
+        const val DEFAULT_WAKE_AUDIO_SOURCE = WAKE_AUDIO_SOURCE_MIC
+        /** 喚醒階段預設啟用軟體動態增益控制（AGC），提升遠距離或低音量喚醒成功率。 */
+        const val DEFAULT_WAKE_SOFTWARE_AGC_ENABLED = true
         /** 預設 LLM 端點採用 Agnes AI（相容 OpenAI Chat Completions；agnes-2.5-flash 將於 2026/11/30 停用）。 */
         const val DEFAULT_LLM_BASE_URL = "https://apihub.agnes-ai.com/v1"
         const val DEFAULT_LLM_MODEL = "agnes-3.0-flash"

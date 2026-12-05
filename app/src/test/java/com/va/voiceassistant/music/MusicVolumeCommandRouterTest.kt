@@ -215,6 +215,8 @@ class MusicVolumeCommandRouterTest {
     @Test
     fun `respects a custom wake phrase`() {
         assertEquals(MusicCommand.VolumeDown, parse("小幫手聲音小一點", wakePhrase = "小幫手"))
+        assertEquals(MusicCommand.VolumeUp, parse("火雞聲音大一點", wakePhrase = "夥計、伙計、火雞"))
+        assertEquals(MusicCommand.VolumeDown, parse("伙計聲音小一點", wakePhrase = "夥計、伙計、火雞"))
     }
 
     @Test

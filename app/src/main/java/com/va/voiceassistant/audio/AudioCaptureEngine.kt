@@ -6,6 +6,8 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AudioEffect
+import android.media.audiofx.AutomaticGainControl
 import android.os.Process
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
@@ -18,6 +20,7 @@ import kotlinx.coroutines.withContext
 
 class AudioCaptureEngine(
     private val context: Context,
+    private val preferredAudioSource: String = SOURCE_MIC,
     override val frameQueue: BoundedAudioFrameQueue = BoundedAudioFrameQueue(FRAME_QUEUE_CAPACITY),
     private val onFrame: () -> Unit,
     private val onDroppedFrame: () -> Unit,
@@ -32,6 +35,9 @@ class AudioCaptureEngine(
     private var audioRecord: AudioRecord? = null
 
     @Volatile
+    private var hardwareAgc: AutomaticGainControl? = null
+
+    @Volatile
     private var readThread: Thread? = null
 
     override fun start(): String {
@@ -41,10 +47,11 @@ class AudioCaptureEngine(
                 PackageManager.PERMISSION_GRANTED,
         ) { "RECORD_AUDIO permission is not granted" }
 
-        val (record, sourceName) = createAndStartWithFallback()
+        val (record, agc, sourceName) = createAndStartWithFallback()
         synchronized(resourceLock) {
             check(audioRecord == null) { "Only one AudioRecord may be owned" }
             audioRecord = record
+            hardwareAgc = agc
         }
         running.set(true)
         lastFrameElapsedMs.set(SystemClock.elapsedRealtime())
@@ -72,32 +79,54 @@ class AudioCaptureEngine(
         readThread = null
 
         synchronized(resourceLock) {
+            runCatching { hardwareAgc?.release() }
+            hardwareAgc = null
             runCatching { audioRecord?.release() }
             audioRecord = null
         }
         frameQueue.clear()
     }
 
-    private fun createAndStartWithFallback(): Pair<AudioRecord, String> {
-        var voiceRecognitionFailure: Throwable? = null
-        try {
-            val record = createRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION)
-            startRecord(record)
-            return record to SOURCE_VOICE_RECOGNITION
-        } catch (error: Throwable) {
-            voiceRecognitionFailure = error
+    private fun createAndStartWithFallback(): Triple<AudioRecord, AutomaticGainControl?, String> {
+        val candidates = resolveCandidateSourceNames(preferredAudioSource)
+        val failures = mutableListOf<String>()
+        var lastError: Throwable? = null
+
+        for (sourceName in candidates) {
+            val source = toMediaRecorderSource(sourceName)
+            var record: AudioRecord? = null
+            var agc: AutomaticGainControl? = null
+            try {
+                record = createRecord(source)
+                if (sourceName == SOURCE_MIC) {
+                    agc = attachHardwareAgc(record.audioSessionId)
+                }
+                startRecord(record)
+                val reportedSource = if (agc != null) "$sourceName+HW_AGC" else sourceName
+                return Triple(record, agc, reportedSource)
+            } catch (error: Throwable) {
+                runCatching { agc?.release() }
+                runCatching { record?.release() }
+                failures += "$sourceName=${error.javaClass.simpleName}"
+                lastError = error
+            }
         }
 
-        try {
-            val record = createRecord(MediaRecorder.AudioSource.MIC)
-            startRecord(record)
-            return record to SOURCE_MIC
-        } catch (micError: Throwable) {
-            val detail = "VOICE_RECOGNITION=${voiceRecognitionFailure.javaClass.simpleName}; " +
-                "MIC=${micError.javaClass.simpleName}"
-            throw AudioInitializationException(detail, micError)
-        }
+        throw AudioInitializationException(failures.joinToString("; "), lastError)
     }
+
+    private fun attachHardwareAgc(audioSessionId: Int): AutomaticGainControl? = runCatching {
+        if (!AutomaticGainControl.isAvailable()) return null
+        AutomaticGainControl.create(audioSessionId)?.let { agc ->
+            val status = agc.setEnabled(true)
+            if (status == AudioEffect.SUCCESS && agc.enabled) {
+                agc
+            } else {
+                runCatching { agc.release() }
+                null
+            }
+        }
+    }.getOrNull()
 
     private fun createRecord(source: Int): AudioRecord {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
@@ -217,6 +246,19 @@ class AudioCaptureEngine(
         private const val THREAD_JOIN_TIMEOUT_MS = 1_500L
         const val SOURCE_VOICE_RECOGNITION = "VOICE_RECOGNITION"
         const val SOURCE_MIC = "MIC"
+        const val SOURCE_UNPROCESSED = "UNPROCESSED"
+
+        internal fun resolveCandidateSourceNames(preferred: String): List<String> = when (preferred) {
+            SOURCE_VOICE_RECOGNITION -> listOf(SOURCE_VOICE_RECOGNITION, SOURCE_MIC)
+            SOURCE_UNPROCESSED -> listOf(SOURCE_UNPROCESSED, SOURCE_MIC, SOURCE_VOICE_RECOGNITION)
+            else -> listOf(SOURCE_MIC, SOURCE_VOICE_RECOGNITION)
+        }
+
+        private fun toMediaRecorderSource(sourceName: String): Int = when (sourceName) {
+            SOURCE_VOICE_RECOGNITION -> MediaRecorder.AudioSource.VOICE_RECOGNITION
+            SOURCE_UNPROCESSED -> MediaRecorder.AudioSource.UNPROCESSED
+            else -> MediaRecorder.AudioSource.MIC
+        }
     }
 }
 

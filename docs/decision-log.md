@@ -321,3 +321,26 @@
   - MuMu `vmindex 0`（Android 15.0，ABI `x86_64,arm64-v8a,x86`）覆蓋安裝 `app-arm64-v8a-debug.apk`（56→57，`versionName=1.1.5`）、冷啟動（`MainActivity` 前景、PID 36587 存活、`logcat` 無 App 致命錯誤）通過。
   - **待真機驗收**：真實 Agnes AI（`agnes-3.0-flash`）的串流 `tool_calls` 觸發與語音回覆品質、真機網路連往 Google News RSS／Open-Meteo 的即時回應速度、未指定天氣地點的追問互動，以及 R8 Release 建置實測。
 - 版號 `1.1.5`／`versionCode 57`（行為變更且交付新 APK；Preview／部署不適用）。
+
+## 1.1.6（2026-12-05，main，使用者核准：喚醒階段收音來源切換、自適應軟體 AGC 與多喚醒詞支援）
+
+- **背景**：
+  1. 使用者實測呼叫「小助手」時收音效果不佳，常需靠近麥克風才有反應；主要使用情境包含車內（路噪＋音樂播放）與房間角落（距離約 1 公尺）。查核程式碼確認 `AudioCaptureEngine` 原固定優先使用 `VOICE_RECOGNITION`（多數機型針對近場調校且關閉 AGC），且 PCM16 原始訊號未經增益直接送進 `SherpaWakeWordEngine`。
+  2. 使用者將喚醒詞改為「夥計」時，口語發音可能偏向「伙計／火雞」等近音變體，希望可設定多個喚醒詞、命中任一個即喚醒。
+- **使用者核准範圍（對話確認）**：
+  - 喚醒階段支援切換收音來源（`MIC`／`VOICE_RECOGNITION`／`UNPROCESSED`）與軟體動態增益（Software AGC）；預設值為 `MIC` + 軟體 AGC 開啟。
+  - 支援多喚醒詞（以頓號／逗號／斜線分隔，最多 5 組，任一命中即喚醒），一起併入 `1.1.6`／`versionCode 58`，以便 App 內建更新檢查發現新版本。
+- **做法**：
+  - `AssistantSettings`／`SettingsRepository` 新增 `wakeAudioSource`（預設 `MIC`）與 `wakeSoftwareAgcEnabled`（預設 `true`），舊 DataStore 缺鍵自動套用預設值；`wakePhrase` 支援以頓號／逗號／斜線／空白分隔最多 5 組（每組 2–8 個中文字），正規化以 `、` 串接並提供 `wakePhrases`／`primaryWakePhrase`（單一喚醒詞格式完全向下相容）。
+  - `AudioCaptureEngine` 依設定優先建立指定 `AudioSource` 並於初始化／啟動失敗時自動回退；使用 `MIC` 時嘗試掛載系統 `AutomaticGainControl`，確認 `setEnabled(true)` 成功且 `enabled == true` 才保留並於診斷回報 `MIC+HW_AGC`（否則立即釋放），`stop()` 時一併釋放。
+  - 新增 `WakeAudioGainProcessor`（自適應底噪追蹤：下降快、上升慢，僅超過底噪 1.6 倍才放大以避開房間環境音與車內持續路噪；最高 6x 增益上限、大聲即時降增益 instant attack ＋ 0.90 峰值保護防止開頭削波、單幀內線性過渡增益與 `tanh` 軟限幅），接入 `SherpaWakeWordEngine`（關閉時原樣直通）。
+  - `WakePhraseCompiler` 支援解析並驗證多組中文喚醒詞，自動去除相同拼音（例如「夥計」與「伙計」同為 `h uǒ j ì` 只註冊一次），以 `/` 串接送入 `KeywordSpotter.createStream(...)`；`SherpaWakeWordEngine` 改為比對 `acceptedKeywords` 集合，任一命中即喚醒（並維持對內建 `keywords.txt` 非選定詞的過濾）。
+  - 介面與路由：`VoicePage`、常駐通知與 TTS 測試語句顯示主喚醒詞（`primaryWakePhrase`），診斷頁顯示完整清單；`MusicVolumeCommandRouter` 與 `NavigationCommandRouter` 支援剝除清單中任一喚醒詞前綴；`SettingsPage` 更新喚醒詞與收音設定介面與說明；同步更新 `docs/ARCHITECTURE.md`。
+- **審查與修正**：收音優化部分於同對話切換 Claude Opus 依 `.agents/skills/review-changes/SKILL.md` 審查（非完全獨立審查）並補齊自適應底噪、instant attack、峰值保護、單幀線性過渡、`+HW_AGC` 診斷標示與對應測試；多喚醒詞變更完成同模型自我審查（非獨立審查）。
+- **驗證**：`.\gradlew.bat --no-daemon test lint assembleDebug` 通過（Debug／Release 單元測試各 335 項、0 失敗 0 跳過，含 `WakeAudioGainProcessorTest`、`AudioCaptureSourceFallbackTest`、`WakePhraseCompilerTest`、`AssistantSettingsTest`、`MusicVolumeCommandRouterTest` 與 `NavigationCommandRouterTest` 新增案例）；最新 Debug APK SHA-256：
+  - `app-arm64-v8a-debug.apk`（45.33 MB）：`01835588316B9CCD261AF33E7FB0D1F7EC07801FE489ABF5892F7436B58AE1CE`
+  - `app-armeabi-v7a-debug.apk`（37.47 MB）：`375E59D3C4CE9E69DAAEE6CA2FD9FD4CFF837803E04691D937694D4F30D4B22A`
+  - `app-universal-debug.apk`（63.29 MB）：`CFA59E7EE111717C3E6FD49E87A57803412ACE62E889F81C39BBE7B81A3F460D`
+  - MuMu smoke：未執行（目前工作環境 PATH 無 `adb`，未另行啟動模擬器）。
+  - **待真機驗收**：房間 1 公尺與車內（路噪＋音樂）情境下，比較 `MIC`／`VOICE_RECOGNITION` 與軟體 AGC 開關的喚醒率、近距離不破音、多喚醒詞（如「夥計、火雞」）任一觸發與誤觸發情形，以及 R8 Release 建置實測。
+- 版號 `1.1.6`／`versionCode 58`（行為與 UI 變更且交付新 APK；Preview／部署不適用）。

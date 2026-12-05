@@ -132,8 +132,10 @@ object MusicVolumeCommandRouter {
         val phrase = transcript.trim().replace(punctuation, "").trim()
         if (phrase.isBlank()) return null
 
-        val wakePrefix = wakePhrase.trim().takeIf { it.isNotBlank() }
-            ?.let { Regex("^${Regex.escape(it)}") }
+        val wakePrefix = AssistantSettings.parseWakePhrases(wakePhrase)
+            .sortedByDescending { it.length }
+            .takeIf { it.isNotEmpty() }
+            ?.let { phrases -> Regex("^(?:${phrases.joinToString("|", transform = Regex::escape)})") }
         var stripped = phrase
         repeat(MAX_STRIP_PASSES) {
             val next = stripped

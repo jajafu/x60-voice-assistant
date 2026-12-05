@@ -143,7 +143,7 @@ fun DeviceDiagnosticsScreen(
                     modifier = constrained,
                     diagnostics = m1Diagnostics,
                     serviceRunning = serviceRunning,
-                    wakePhrase = assistantSettings.wakePhrase,
+                    wakePhrase = assistantSettings.primaryWakePhrase,
                     errorMessage = errorMessage,
                     onPrimaryAction = onPrimaryAction,
                     onPauseOrResume = onPauseOrResume,

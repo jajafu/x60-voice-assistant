@@ -50,8 +50,10 @@ object NavigationCommandRouter {
         if (phrase.isBlank()) return null
 
         // 喚醒詞可能仍留在逐字稿裡（使用者說「小助手，導航到台北101」），先把它與客套話剝掉。
-        val wakePrefix = wakePhrase.trim().takeIf { it.isNotBlank() }
-            ?.let { Regex("^${Regex.escape(it)}\\s*") }
+        val wakePrefix = AssistantSettings.parseWakePhrases(wakePhrase)
+            .sortedByDescending { it.length }
+            .takeIf { it.isNotEmpty() }
+            ?.let { phrases -> Regex("^(?:${phrases.joinToString("|", transform = Regex::escape)})\\s*") }
         var stripped = phrase
         repeat(MAX_STRIP_PASSES) {
             val next = stripped

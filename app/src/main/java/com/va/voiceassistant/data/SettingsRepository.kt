@@ -27,6 +27,8 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.AUTO_START_LISTENING] = settings.autoStartListening
             prefs[Keys.WAKE_PHRASE] = settings.wakePhrase
             prefs[Keys.WAKE_ACKNOWLEDGEMENT] = settings.wakeAcknowledgement
+            prefs[Keys.WAKE_AUDIO_SOURCE] = settings.wakeAudioSource
+            prefs[Keys.WAKE_SOFTWARE_AGC_ENABLED] = settings.wakeSoftwareAgcEnabled
             prefs[Keys.BASE_URL] = settings.baseUrl.trim()
             prefs[Keys.MODEL] = settings.model.trim()
             prefs[Keys.ENDPOINT] = settings.endpoint.trim()
@@ -74,6 +76,10 @@ class SettingsRepository(private val context: Context) {
         wakePhrase = prefs[Keys.WAKE_PHRASE] ?: AssistantSettings.DEFAULT_WAKE_PHRASE,
         wakeAcknowledgement = prefs[Keys.WAKE_ACKNOWLEDGEMENT]
             ?: AssistantSettings.DEFAULT_WAKE_ACKNOWLEDGEMENT,
+        wakeAudioSource = prefs[Keys.WAKE_AUDIO_SOURCE]
+            ?: AssistantSettings.DEFAULT_WAKE_AUDIO_SOURCE,
+        wakeSoftwareAgcEnabled = prefs[Keys.WAKE_SOFTWARE_AGC_ENABLED]
+            ?: AssistantSettings.DEFAULT_WAKE_SOFTWARE_AGC_ENABLED,
         baseUrl = prefs[Keys.BASE_URL] ?: AssistantSettings.DEFAULT_LLM_BASE_URL,
         model = prefs[Keys.MODEL] ?: AssistantSettings.DEFAULT_LLM_MODEL,
         endpoint = prefs[Keys.ENDPOINT] ?: AssistantSettings.DEFAULT_LLM_ENDPOINT,
@@ -116,6 +122,8 @@ class SettingsRepository(private val context: Context) {
         val AUTO_START_LISTENING = booleanPreferencesKey("auto_start_listening")
         val WAKE_PHRASE = stringPreferencesKey("wake_phrase")
         val WAKE_ACKNOWLEDGEMENT = stringPreferencesKey("wake_acknowledgement")
+        val WAKE_AUDIO_SOURCE = stringPreferencesKey("wake_audio_source")
+        val WAKE_SOFTWARE_AGC_ENABLED = booleanPreferencesKey("wake_software_agc_enabled")
         val BASE_URL = stringPreferencesKey("llm_base_url")
         val MODEL = stringPreferencesKey("llm_model")
         val ENDPOINT = stringPreferencesKey("llm_endpoint")

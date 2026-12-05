@@ -147,4 +147,42 @@ class AssistantSettingsTest {
                 .wakeAcknowledgement.length,
         )
     }
+
+    @Test
+    fun `wake audio source defaults to MIC and falls back to MIC on unknown values`() {
+        val defaults = AssistantSettings()
+        assertEquals(AssistantSettings.WAKE_AUDIO_SOURCE_MIC, defaults.wakeAudioSource)
+        assertEquals(true, defaults.wakeSoftwareAgcEnabled)
+        assertEquals(
+            AssistantSettings.WAKE_AUDIO_SOURCE_MIC,
+            AssistantSettings(wakeAudioSource = "unknown").normalized().wakeAudioSource,
+        )
+        assertEquals(
+            AssistantSettings.WAKE_AUDIO_SOURCE_VOICE_RECOGNITION,
+            AssistantSettings(wakeAudioSource = AssistantSettings.WAKE_AUDIO_SOURCE_VOICE_RECOGNITION)
+                .normalized().wakeAudioSource,
+        )
+        assertEquals(
+            AssistantSettings.WAKE_AUDIO_SOURCE_UNPROCESSED,
+            AssistantSettings(wakeAudioSource = AssistantSettings.WAKE_AUDIO_SOURCE_UNPROCESSED)
+                .normalized().wakeAudioSource,
+        )
+    }
+
+    @Test
+    fun `wake phrase supports multiple phrases with canonical separator and primary display`() {
+        val settings = AssistantSettings(wakePhrase = " 夥計, 伙計 / 火雞 、 夥計 ").normalized()
+        assertEquals("夥計、伙計、火雞", settings.wakePhrase)
+        assertEquals(listOf("夥計", "伙計", "火雞"), settings.wakePhrases)
+        assertEquals("夥計", settings.primaryWakePhrase)
+
+        val capped = AssistantSettings(wakePhrase = "一二、二三、三四、四五、五六、六七").normalized()
+        assertEquals(5, capped.wakePhrases.size)
+        assertEquals("一二、二三、三四、四五、五六", capped.wakePhrase)
+
+        assertEquals(
+            AssistantSettings.DEFAULT_WAKE_PHRASE,
+            AssistantSettings(wakePhrase = "  、 , ").normalized().wakePhrase,
+        )
+    }
 }

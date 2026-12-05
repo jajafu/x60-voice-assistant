@@ -223,13 +223,23 @@ internal fun InfoRow(label: String, value: String) {
 }
 
 internal fun wakePhraseError(value: String): String? {
-    val phrase = value.trim()
-    val count = phrase.codePointCount(0, phrase.length)
-    return when {
-        count !in 2..AssistantSettings.MAX_WAKE_PHRASE_LENGTH -> "請輸入 2–${AssistantSettings.MAX_WAKE_PHRASE_LENGTH} 個中文字"
-        phrase.codePoints().anyMatch { Character.UnicodeScript.of(it) != Character.UnicodeScript.HAN } -> "目前只支援中文喚醒詞"
-        else -> null
+    val phrases = AssistantSettings.parseWakePhrases(value)
+    if (phrases.isEmpty()) {
+        return "請輸入 2–${AssistantSettings.MAX_WAKE_PHRASE_LENGTH} 個中文字（可設多個，用頓號或逗號分隔）"
     }
+    if (phrases.size > AssistantSettings.MAX_WAKE_PHRASE_COUNT) {
+        return "最多可設定 ${AssistantSettings.MAX_WAKE_PHRASE_COUNT} 組喚醒詞"
+    }
+    for (phrase in phrases) {
+        val count = phrase.codePointCount(0, phrase.length)
+        if (count !in 2..AssistantSettings.MAX_WAKE_PHRASE_LENGTH) {
+            return "每個喚醒詞請輸入 2–${AssistantSettings.MAX_WAKE_PHRASE_LENGTH} 個中文字"
+        }
+        if (phrase.codePoints().anyMatch { Character.UnicodeScript.of(it) != Character.UnicodeScript.HAN }) {
+            return "目前只支援中文喚醒詞（可用頓號或逗號分隔多個）"
+        }
+    }
+    return null
 }
 
 internal fun wakeAcknowledgementError(value: String): String? {

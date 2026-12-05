@@ -751,7 +751,7 @@ class MainActivity : ComponentActivity() {
             try {
                 val status = engine.initialize()
                 check(status.available) { status.message }
-                engine.speak("${settings.wakePhrase}語音測試完成。")
+                engine.speak("${settings.primaryWakePhrase}語音測試完成。")
                 showFeedback("TTS 測試完成：${status.engine}，${status.voice}")
             } catch (error: Exception) {
                 showFeedback("TTS 測試失敗：${error.message ?: error.javaClass.simpleName}")

@@ -436,9 +436,11 @@ internal fun SettingsPage(
                     OutlinedTextField(
                         value = draft.wakePhrase,
                         onValueChange = { draft = draft.copy(wakePhrase = it) },
-                        label = { Text("喚醒詞") },
+                        label = { Text("喚醒詞（可設多個）") },
                         supportingText = {
-                            Text(wakeError ?: "2–${AssistantSettings.MAX_WAKE_PHRASE_LENGTH} 個中文字；建議 3–5 音節不易誤觸。")
+                            Text(
+                                wakeError ?: "每個 2–${AssistantSettings.MAX_WAKE_PHRASE_LENGTH} 個中文字，最多 ${AssistantSettings.MAX_WAKE_PHRASE_COUNT} 組（以頓號或逗號分隔，如：夥計、火雞），任一命中即喚醒。",
+                            )
                         },
                         isError = wakeError != null,
                         singleLine = true,
@@ -454,6 +456,44 @@ internal fun SettingsPage(
                         isError = wakeAcknowledgementError != null,
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    )
+                    Text(
+                        "喚醒收音來源",
+                        style = MaterialTheme.typography.titleSmall,
+                        modifier = Modifier.padding(top = 14.dp, bottom = 6.dp),
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf(
+                            AssistantSettings.WAKE_AUDIO_SOURCE_MIC to "一般麥克風",
+                            AssistantSettings.WAKE_AUDIO_SOURCE_VOICE_RECOGNITION to "語音辨識",
+                            AssistantSettings.WAKE_AUDIO_SOURCE_UNPROCESSED to "原始",
+                        ).forEach { (source, label) ->
+                            FilterChip(
+                                selected = draft.wakeAudioSource == source,
+                                onClick = { draft = draft.copy(wakeAudioSource = source) },
+                                label = { Text(label) },
+                                modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                            )
+                        }
+                    }
+                    Text(
+                        "「一般麥克風」通常遠場收音較靈敏（並自動嘗試啟用系統 AGC，診斷頁會標示 +HW_AGC）；「原始」供進階測試用、音量可能偏小。不支援時會自動回退。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp, bottom = 8.dp),
+                    )
+                    ToggleRow(
+                        label = "喚醒收音自動增益（軟體 AGC）",
+                        checked = draft.wakeSoftwareAgcEnabled,
+                        enabled = true,
+                    ) { draft = draft.copy(wakeSoftwareAgcEnabled = it) }
+                    Text(
+                        "會自適應追蹤環境底噪，動態放大遠距離微弱語音並避免近距離爆音；若在車內或吵雜環境仍易誤觸發，可關閉此項或改選「語音辨識」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }

@@ -75,4 +75,16 @@ class NavigationCommandRouterTest {
     fun `rejects blank input`() {
         assertNull(NavigationCommandRouter.parse("   "))
     }
+
+    @Test
+    fun `strips any alias from multi-phrase wake setting`() {
+        assertEquals(
+            NavigationCommand.Navigate("台北101"),
+            NavigationCommandRouter.parse("火雞，導航到台北101", wakePhrase = "夥計、伙計、火雞"),
+        )
+        assertEquals(
+            NavigationCommand.Navigate("桃園機場"),
+            NavigationCommandRouter.parse("伙計導航到桃園機場", wakePhrase = "夥計、伙計、火雞"),
+        )
+    }
 }

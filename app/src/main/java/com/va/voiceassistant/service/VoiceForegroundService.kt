@@ -165,7 +165,7 @@ class VoiceForegroundService : Service() {
             if (!acquireWakeLock() || !active.get()) return
             val modelManager = ModelPackManager(applicationContext)
             val settings = SettingsRepository(applicationContext).current()
-            activeWakePhrase = settings.wakePhrase
+            activeWakePhrase = settings.primaryWakePhrase
 
             // 並行化（優化 A）：模型驗證、系統辨識探測、TTS 初始化三者互不相依，改為同時
             // 進行，以縮短慢速裝置（如電視）的啟動等待。await 仍依原順序，維持原本的失敗
@@ -234,7 +234,11 @@ class VoiceForegroundService : Service() {
             }
             // 驗證通過後立刻並行載入 KWS 與 VAD ONNX 模型，縮短冷啟動等待。
             val kwsEngineDeferred = serviceScope.async(Dispatchers.Default) {
-                val engine = SherpaWakeWordEngine(assets, settings.wakePhrase)
+                val engine = SherpaWakeWordEngine(
+                    assetManager = assets,
+                    wakePhrase = settings.wakePhrase,
+                    softwareAgcEnabled = settings.wakeSoftwareAgcEnabled,
+                )
                 if (!isActive || !active.get()) {
                     runCatching { engine.close() }
                     throw CancellationException("Service stopped during KWS load")
@@ -278,6 +282,7 @@ class VoiceForegroundService : Service() {
             }
             val audio = AudioCaptureEngine(
                 context = applicationContext,
+                preferredAudioSource = settings.wakeAudioSource,
                 onFrame = M1DiagnosticsRepository::onAudioFrame,
                 onDroppedFrame = M1DiagnosticsRepository::onDroppedFrame,
                 onReadError = M1DiagnosticsRepository::onAudioError,
