@@ -123,10 +123,11 @@ internal fun MessageCard(message: String, error: Boolean = false) {
 }
 
 @Composable
-internal fun StatusPill(text: String, positive: Boolean) {
+internal fun StatusPill(text: String, positive: Boolean, modifier: Modifier = Modifier) {
     Surface(
         color = if (positive) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainerHighest,
         shape = CircleShape,
+        modifier = modifier,
     ) {
         Text(
             text,

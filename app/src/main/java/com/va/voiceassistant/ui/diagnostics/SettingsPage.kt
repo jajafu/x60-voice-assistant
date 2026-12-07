@@ -15,6 +15,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -40,7 +41,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.va.voiceassistant.BuildConfig
 import com.va.voiceassistant.data.AssistantSettings
@@ -101,7 +101,6 @@ internal fun SettingsPage(
     var lastLoaded by remember { mutableStateOf(saved) }
     val numberFields = remember { NumberSettingsFields(saved) }
     var llmApiKey by remember { mutableStateOf("") }
-    var revealLlmKey by remember { mutableStateOf(false) }
     var llmAdvancedExpanded by rememberSaveable { mutableStateOf(false) }
     var speechTimingExpanded by rememberSaveable { mutableStateOf(false) }
     var confirmDeleteLlmKey by remember { mutableStateOf(false) }
@@ -219,30 +218,24 @@ internal fun SettingsPage(
                     title = "AI 模型與連線",
                     subtitle = "語音辨識使用手機系統服務；一般問答送至下方 OpenAI 相容端點（預設 Agnes AI）。",
                 ) {
-                    StatusPill(if (saved.connectionVerified) "連線已驗證" else "尚未驗證", saved.connectionVerified)
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    OutlinedButton(
+                        onClick = onOpenAgnesGuide,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
                     ) {
-                        OutlinedButton(
-                            onClick = onOpenAgnesGuide,
-                            modifier = Modifier.weight(1f).height(46.dp),
-                        ) {
-                            Text("Agnes 申請教學")
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                draft = draft.copy(
-                                    baseUrl = AssistantSettings.DEFAULT_LLM_BASE_URL,
-                                    model = AssistantSettings.DEFAULT_LLM_MODEL,
-                                    endpoint = AssistantSettings.DEFAULT_LLM_ENDPOINT,
-                                )
-                                onShowFeedback("已填入 Agnes 預設網址與模型，請貼上 API Key 並測試連線。")
-                            },
-                            modifier = Modifier.weight(1f).height(46.dp),
-                        ) {
-                            Text("套用 Agnes 預設")
-                        }
+                        Text("Agnes 申請教學")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            draft = draft.copy(
+                                baseUrl = AssistantSettings.DEFAULT_LLM_BASE_URL,
+                                model = AssistantSettings.DEFAULT_LLM_MODEL,
+                                endpoint = AssistantSettings.DEFAULT_LLM_ENDPOINT,
+                            )
+                            onShowFeedback("已填入 Agnes 預設網址與模型，請貼上 API Key 並測試連線。")
+                        },
+                        modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(48.dp),
+                    ) {
+                        Text("套用 Agnes 預設")
                     }
                     SettingsField("Base URL", draft.baseUrl, enabled = true) { draft = draft.copy(baseUrl = it) }
                     SettingsField("Model", draft.model, enabled = true) { draft = draft.copy(model = it) }
@@ -252,11 +245,15 @@ internal fun SettingsPage(
                         onValueChange = { llmApiKey = it },
                         label = { Text("LLM API Key（目前：$maskedLlmApiKey）") },
                         singleLine = true,
-                        visualTransformation = if (revealLlmKey) VisualTransformation.None else PasswordVisualTransformation(),
+                        visualTransformation = PasswordVisualTransformation(),
                         supportingText = { Text("留白會保留現有 Key；Key 以 Keystore 加密，永不寫入 Log。") },
                         modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                     )
-                    ToggleRow("暫時顯示新輸入的 LLM Key", revealLlmKey, enabled = true) { revealLlmKey = it }
+                    StatusPill(
+                        text = if (saved.connectionVerified) "連線已驗證" else "尚未驗證",
+                        positive = saved.connectionVerified,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
                     Button(
                         onClick = { onTestConnection(effectiveDraft.normalized(), llmApiKey) },
                         enabled = !testingConnection && draft.baseUrl.isNotBlank() && draft.model.isNotBlank(),
@@ -269,11 +266,15 @@ internal fun SettingsPage(
                         }
                     }
                     if (maskedLlmApiKey != "未設定") {
-                        TextButton(
+                        Button(
                             onClick = { confirmDeleteLlmKey = true },
-                            modifier = Modifier.fillMaxWidth().padding(top = 4.dp).height(44.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.error,
+                                contentColor = MaterialTheme.colorScheme.onError,
+                            ),
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp).height(48.dp),
                         ) {
-                            Text("刪除 LLM API Key", color = MaterialTheme.colorScheme.error)
+                            Text("刪除 LLM API Key")
                         }
                     }
                     ToggleRow("ASR 同音校正（LLM）", draft.llmCorrectionEnabled, enabled = true) {

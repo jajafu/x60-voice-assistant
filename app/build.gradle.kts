@@ -15,8 +15,8 @@ android {
         applicationId = "com.va.voiceassistant"
         minSdk = 26
         targetSdk = 35
-        versionCode = 59
-        versionName = "1.1.7"
+        versionCode = 60
+        versionName = "1.1.8"
 
         testInstrumentationRunner = "com.va.voiceassistant.KeystoreInstrumentation"
         vectorDrawables.useSupportLibrary = true
