@@ -35,7 +35,8 @@ class AssistantSettingsTest {
     }
 
     @Test
-    fun `follow up accepts zero and clamps outside range`() {
+    fun `follow up defaults to zero and clamps outside range`() {
+        assertEquals(0, AssistantSettings().followUpSeconds)
         assertEquals(0, AssistantSettings(followUpSeconds = 0).normalized().followUpSeconds)
         assertEquals(0, AssistantSettings(followUpSeconds = -1).normalized().followUpSeconds)
         assertEquals(30, AssistantSettings(followUpSeconds = 31).normalized().followUpSeconds)

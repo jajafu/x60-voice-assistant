@@ -78,4 +78,27 @@ class MusicReplyFormatterTest {
             ).message,
         )
     }
+
+    @Test
+    fun `resume media and external media replies skip follow up on resume and avoid song-only wording`() {
+        val resumed = MusicReplyFormatter.externalMediaResumed("測試影片")
+        assertEquals("好的，繼續播放《測試影片》。", resumed.message)
+        assertEquals("好的，繼續播放《測試影片》。", resumed.deferredMessage)
+        assertEquals(true, resumed.confirmedPlayback)
+        assertEquals(true, resumed.skipFollowUp)
+
+        val resumedNoTitle = MusicReplyFormatter.externalMediaResumed(null)
+        assertEquals("好的，已繼續播放。", resumedNoTitle.message)
+        assertEquals("好的，繼續播放。", resumedNoTitle.deferredMessage)
+        assertEquals(true, resumedNoTitle.skipFollowUp)
+
+        val nextVideo = MusicReplyFormatter.externalMediaSkipped(next = true, title = "第二集")
+        assertEquals("好的，下一個是《第二集》。", nextVideo.message)
+        assertEquals("好的，下一個是《第二集》，稍後播放。", nextVideo.deferredMessage)
+        assertFalse(nextVideo.skipFollowUp)
+
+        val restarted = MusicReplyFormatter.externalMediaSkipped(next = false, title = "第一集", restartedCurrent = true)
+        assertEquals("好的，已回到開頭。", restarted.message)
+        assertEquals("好的，已回到開頭，稍後播放。", restarted.deferredMessage)
+    }
 }

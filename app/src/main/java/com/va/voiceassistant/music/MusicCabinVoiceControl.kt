@@ -55,7 +55,7 @@ object MusicCabinVoiceControl {
         is MusicCommand.SearchAndPlay -> COMMAND_PLAY_QUERY to command.query
         is MusicCommand.PlayArtist -> COMMAND_PLAY_ARTIST to command.artist
         MusicCommand.PlayFavorites -> COMMAND_PLAY_LIKED to null
-        MusicCommand.Play -> COMMAND_PLAY to null
+        MusicCommand.Play, MusicCommand.ResumeMedia -> COMMAND_PLAY to null
         MusicCommand.Pause -> COMMAND_PAUSE to null
         MusicCommand.Next -> COMMAND_NEXT to null
         MusicCommand.Previous -> COMMAND_PREVIOUS to null
@@ -252,17 +252,25 @@ object MusicCabinVoiceReplies {
                     }
                 } else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
             }
-            MusicCommand.Play -> {
+            MusicCommand.Play, MusicCommand.ResumeMedia -> {
+                val skipFollowUp = command == MusicCommand.ResumeMedia
                 if (result.status == "played") {
                     // 空隊列時對方已改播喜愛清單：照喜愛的說法回。
-                    if (result.title == null) speakNow(result, appName)
+                    if (result.title == null) speakNow(result, appName).copy(skipFollowUp = skipFollowUp)
                     else MusicReplyFormatter.confirmedPlayback(
                         MusicCommand.PlayFavorites, result.title, result.artist,
-                    )
+                    ).copy(skipFollowUp = skipFollowUp)
                 } else if (result.status == "ok" && result.title == null && result.message.isBlank()) {
-                    MusicActionResult("已送出播放指令給$appName。")
-                } else if (result.title == null) speakNow(result, appName)
-                else MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
+                    MusicActionResult("已送出播放指令給$appName。", skipFollowUp = skipFollowUp)
+                } else if (result.title == null) {
+                    if (command == MusicCommand.ResumeMedia && result.message.isBlank()) {
+                        MusicReplyFormatter.confirmedPlayback(MusicCommand.ResumeMedia, null, null)
+                    } else {
+                        speakNow(result, appName).copy(skipFollowUp = skipFollowUp)
+                    }
+                } else {
+                    MusicReplyFormatter.confirmedPlayback(command, result.title, result.artist)
+                }
             }
             MusicCommand.Next, MusicCommand.Previous -> {
                 if (result.title == null) {

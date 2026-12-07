@@ -310,19 +310,13 @@ class VoiceForegroundService : Service() {
                 settings = settings,
                 llm = llmProvider,
                 llmToolExecutor = if (llmProvider != null) LiveInfoToolExecutor() else null,
-                musicExecutor = if (
-                    settings.musicPackageName.isNotBlank() && settings.musicServiceName.isNotBlank()
-                ) {
-                    MusicCabinController(
-                        context = applicationContext,
-                        musicPackageName = settings.musicPackageName,
-                        musicServiceName = settings.musicServiceName,
-                        musicAppName = settings.musicAppName.ifBlank { "音樂 App" },
-                        isTv = DeviceUiMode.isTv(applicationContext),
-                    )
-                } else {
-                    null
-                },
+                musicExecutor = MusicCabinController(
+                    context = applicationContext,
+                    musicPackageName = settings.musicPackageName,
+                    musicServiceName = settings.musicServiceName,
+                    musicAppName = settings.musicAppName.ifBlank { "音樂 App" },
+                    isTv = DeviceUiMode.isTv(applicationContext),
+                ),
                 reminderExecutor = AndroidReminderActionExecutor(applicationContext),
                 navigationExecutor = if (settings.navPackageName.isNotBlank()) {
                     NavigationActionExecutor(

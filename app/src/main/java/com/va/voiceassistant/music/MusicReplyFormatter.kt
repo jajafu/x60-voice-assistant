@@ -18,6 +18,8 @@ object MusicReplyFormatter {
         val immediate = when (command) {
             MusicCommand.Play, is MusicCommand.SearchAndPlay, is MusicCommand.PlayArtist ->
                 if (track == null) "好的，音樂已開始播放。" else "好的，正在播放$track。"
+            MusicCommand.ResumeMedia ->
+                if (track == null) "好的，已繼續播放。" else "好的，繼續播放$track。"
             MusicCommand.PlayFavorites ->
                 if (track == null) "好的，正在播放喜愛歌曲。" else "好的，正在播放喜愛歌曲：$track。"
             MusicCommand.Next ->
@@ -34,6 +36,8 @@ object MusicReplyFormatter {
         val deferred = when (command) {
             MusicCommand.Play, is MusicCommand.SearchAndPlay, is MusicCommand.PlayArtist ->
                 if (track == null) "好的，準備播放音樂。" else "好的，準備播放$track。"
+            MusicCommand.ResumeMedia ->
+                if (track == null) "好的，繼續播放。" else "好的，繼續播放$track。"
             MusicCommand.PlayFavorites ->
                 if (track == null) "好的，準備播放喜愛歌曲。" else "好的，準備播放喜愛歌曲：$track。"
             MusicCommand.Next ->
@@ -47,6 +51,47 @@ object MusicReplyFormatter {
             MusicCommand.VolumeGet,
             MusicCommand.SaveCurrent, MusicCommand.RemoveCurrent -> error("No deferred playback for $command")
         }
-        return MusicActionResult(immediate, deferred, confirmedPlayback = true)
+        return MusicActionResult(
+            message = immediate,
+            deferredMessage = deferred,
+            confirmedPlayback = true,
+            skipFollowUp = command == MusicCommand.ResumeMedia,
+        )
+    }
+
+    /** 外部活躍媒體 App（如前景 YouTube）的確認回覆，避免強套「音樂／下一首」措辭。 */
+    fun externalMediaResumed(title: String?): MusicActionResult {
+        val label = title?.trim()?.takeIf { it.isNotEmpty() }?.let { "《$it》" }
+        return MusicActionResult(
+            message = if (label == null) "好的，已繼續播放。" else "好的，繼續播放$label。",
+            deferredMessage = if (label == null) "好的，繼續播放。" else "好的，繼續播放$label。",
+            confirmedPlayback = true,
+            skipFollowUp = true,
+        )
+    }
+
+    fun externalMediaSkipped(
+        next: Boolean,
+        title: String?,
+        restartedCurrent: Boolean = false,
+    ): MusicActionResult {
+        if (!next && restartedCurrent) {
+            return MusicActionResult(
+                message = "好的，已回到開頭。",
+                deferredMessage = "好的，已回到開頭，稍後播放。",
+                confirmedPlayback = true,
+            )
+        }
+        val direction = if (next) "下一個" else "上一個"
+        val label = title?.trim()?.takeIf { it.isNotEmpty() }?.let { "《$it》" }
+        return MusicActionResult(
+            message = if (label == null) "好的，已切換$direction。" else "好的，${direction}是$label。",
+            deferredMessage = if (label == null) {
+                "好的，已切換$direction，稍後播放。"
+            } else {
+                "好的，${direction}是$label，稍後播放。"
+            },
+            confirmedPlayback = true,
+        )
     }
 }

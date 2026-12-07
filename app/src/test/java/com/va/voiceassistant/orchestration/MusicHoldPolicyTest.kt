@@ -45,4 +45,10 @@ class MusicHoldPolicyTest {
         // 這一輪已經為對話按住時維持按住，音量指令不會把它放開。
         assertTrue(MusicHoldPolicy.shouldPauseAfterAction(MusicCommand.VolumeDown, musicAlreadyHeld = true))
     }
+
+    @Test
+    fun `resume media does not re-pause newly resumed playback but keeps an existing hold`() {
+        assertFalse(MusicHoldPolicy.shouldPauseAfterAction(MusicCommand.ResumeMedia, musicAlreadyHeld = false))
+        assertTrue(MusicHoldPolicy.shouldPauseAfterAction(MusicCommand.ResumeMedia, musicAlreadyHeld = true))
+    }
 }

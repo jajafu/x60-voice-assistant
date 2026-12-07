@@ -116,6 +116,7 @@ class VoiceOrchestrator(
     @Volatile private var resumeMusicAfterSession = false
     @Volatile private var keepMusicPausedAfterSession = false
     @Volatile private var resumeAlarmAfterSession = false
+    @Volatile private var skipFollowUpAfterSpeech = false
 
     val state = mutableState.asStateFlow()
 
@@ -224,6 +225,7 @@ class VoiceOrchestrator(
         if (!startingSession && machine.state !in setOf(VoiceState.THINKING, VoiceState.SPEAKING)) return
         if (startingSession) {
             keepMusicPausedAfterSession = false
+            skipFollowUpAfterSpeech = false
             // 喚醒詞是新話題的邊界：只有同一輪的 Follow Up 視窗才延續上下文，避免舊話題殘留。
             history.clear()
         }
@@ -394,6 +396,7 @@ class VoiceOrchestrator(
         }
         val userText = convertText(result.text)
         lastUserText = userText
+        skipFollowUpAfterSpeech = false
         M1DiagnosticsRepository.setFinalTranscript(userText, result)
         transition(VoiceState.ROUTING, TransitionReason.TRANSCRIPT_READY)
         if (ContextualCloseCommandRouter.matches(userText)) {
@@ -553,14 +556,15 @@ class VoiceOrchestrator(
         if (command == MusicCommand.Pause) {
             resumeMusicAfterSession = false
             keepMusicPausedAfterSession = true
-        } else if (command == MusicCommand.Play || command == MusicCommand.PlayFavorites ||
+        } else if (command == MusicCommand.Play || command == MusicCommand.ResumeMedia ||
+            command == MusicCommand.PlayFavorites ||
             command == MusicCommand.Next || command == MusicCommand.Previous ||
             command is MusicCommand.SearchAndPlay || command is MusicCommand.PlayArtist
         ) {
             keepMusicPausedAfterSession = false
         }
         stateJob = launchState { emit ->
-            val response = try {
+            val rawResponse = try {
                 executor.execute(command)
             } catch (_: TimeoutCancellationException) {
                 MusicActionResult("音樂操作等太久了，請再試一次。")
@@ -568,6 +572,11 @@ class VoiceOrchestrator(
                 throw cancelled
             } catch (_: Exception) {
                 MusicActionResult("音樂操作失敗，請再試一次。")
+            }
+            val response = if (command == MusicCommand.ResumeMedia && rawResponse.confirmedPlayback) {
+                rawResponse.copy(skipFollowUp = true)
+            } else {
+                rawResponse
             }
             if (MusicHoldPolicy.shouldPauseAfterAction(command, resumeMusicAfterSession)) {
                 try {
@@ -742,6 +751,7 @@ class VoiceOrchestrator(
             return
         }
         transition(VoiceState.SPEAKING, TransitionReason.ANSWER_READY)
+        skipFollowUpAfterSpeech = result.skipFollowUp
         ttsRecoveryAttempted = false
         startSpeaking(message)
     }
@@ -808,7 +818,13 @@ class VoiceOrchestrator(
 
     private suspend fun handleSpeechFinished() {
         if (machine.state != VoiceState.SPEAKING) return
-        if (settings.followUpSeconds <= 0) returnToIdle(TransitionReason.SPEECH_FINISHED) else enterFollowUp()
+        val skipFollowUp = skipFollowUpAfterSpeech
+        skipFollowUpAfterSpeech = false
+        if (skipFollowUp || settings.followUpSeconds <= 0) {
+            returnToIdle(TransitionReason.SPEECH_FINISHED)
+        } else {
+            enterFollowUp()
+        }
     }
 
     private suspend fun enterFollowUp() {
@@ -927,6 +943,7 @@ class VoiceOrchestrator(
 
     private suspend fun handlePause() {
         if (machine.state in setOf(VoiceState.STOPPED, VoiceState.ERROR, VoiceState.PAUSED)) return
+        skipFollowUpAfterSpeech = false
         cancelStateWork()
         asr.cancel()
         audio.stop()
@@ -938,6 +955,7 @@ class VoiceOrchestrator(
     private suspend fun returnToIdle(reason: TransitionReason) {
         if (machine.state in setOf(VoiceState.STOPPED, VoiceState.ERROR, VoiceState.STARTING,
                 VoiceState.IDLE_KWS, VoiceState.PAUSED, VoiceState.RECOVERING)) return
+        skipFollowUpAfterSpeech = false
         cancelStateWork()
         asr.cancel()
         audio.stop()
@@ -982,6 +1000,7 @@ class VoiceOrchestrator(
      * handlePause、handleStop、handleSessionFailed 的既有順序不一致。
      */
     private suspend fun beginAudioRecovery(code: VoiceErrorCode, detail: String) {
+        skipFollowUpAfterSpeech = false
         M1DiagnosticsRepository.onAudioError(code, detail)
         val decision = recoveryPolicy.recordFailure(clock.elapsedRealtimeMs())
         val alreadyRecovering = machine.state == VoiceState.RECOVERING
@@ -1008,6 +1027,7 @@ class VoiceOrchestrator(
     }
 
     private suspend fun handleSessionFailed(code: VoiceErrorCode, detail: String) {
+        skipFollowUpAfterSpeech = false
         M1DiagnosticsRepository.recordError(code, detail)
         transition(VoiceState.ERROR, TransitionReason.FATAL_ERROR)
         releaseSessionResources()
@@ -1017,6 +1037,7 @@ class VoiceOrchestrator(
 
     private suspend fun handleStop() {
         if (machine.state == VoiceState.STOPPED) return
+        skipFollowUpAfterSpeech = false
         transition(VoiceState.STOPPED, TransitionReason.USER_STOP)
         releaseSessionResources()
         resumeHeldAlarm()

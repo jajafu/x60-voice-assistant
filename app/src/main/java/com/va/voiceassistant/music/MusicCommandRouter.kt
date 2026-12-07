@@ -2,7 +2,10 @@ package com.va.voiceassistant.music
 
 sealed interface MusicCommand {
     data object Open : MusicCommand
+    /** 明確指向設定中音樂 App 的播放（例如「播放音樂」「放歌」「在 MusicCabin 播放」）。 */
     data object Play : MusicCommand
+    /** 通用恢復播放（「播放／撥放／繼續播放／繼續撥放」），優先恢復最近活躍的媒體 App（如前景 YouTube）。 */
+    data object ResumeMedia : MusicCommand
     data object Pause : MusicCommand
     data object Next : MusicCommand
     data object Previous : MusicCommand
@@ -92,6 +95,7 @@ object MusicCommandRouter {
         val aliases = listOfNotNull("music\\s*cabin", "音樂小屋", "音乐小屋", "音樂App", "音乐App", "音樂程式", "音乐程序", "播放器", selectedNamePattern)
             .distinct().joinToString("|")
         val appName = Regex("(?:$aliases)", RegexOption.IGNORE_CASE)
+        val mentionedMusicApp = appName.containsMatchIn(phrase)
         val normalized = phrase.replace(appName, "MusicApp").trim()
         if (normalized.matches(Regex("^(打開|打开|開啟|开启|啟動|启动)\\s*MusicApp$", RegexOption.IGNORE_CASE))) {
             return MusicCommand.Open
@@ -124,19 +128,34 @@ object MusicCommandRouter {
             "播放音樂收藏", "撥放音樂收藏", "播放音乐收藏", "播放收藏", "撥放收藏",
             "播放收藏歌曲", "播放收藏的歌", "播放喜愛", "播放喜爱", "播放喜愛歌曲", "撥放喜愛歌曲",
             "播放喜歡的歌", "播放喜欢的歌" -> MusicCommand.PlayFavorites
-            "播放", "撥放", "拨放", "播放音樂", "播放音乐", "撥放音樂", "拨放音乐",
+            "播放", "撥放", "拨放",
+            "繼續播放", "继续播放", "繼續撥放", "继续拨放",
+            "恢復播放", "恢复播放", "恢復撥放", "恢复拨放",
+            "繼續播", "继续播", "繼續放", "继续放" ->
+                if (mentionedMusicApp) MusicCommand.Play else MusicCommand.ResumeMedia
+            "播放音樂", "播放音乐", "撥放音樂", "拨放音乐",
             "播音樂", "播音乐", "放音樂", "放音乐", "放歌", "聽歌", "听歌",
             "聽音樂", "听音乐", "想聽音樂", "想听音乐", "我想聽音樂", "我想听音乐",
-            "我要聽音樂", "我要听音乐", "放一首歌", "放首歌", "來首歌", "来首歌",
-            "繼續播放", "继续播放", "恢復播放", "恢复播放" -> MusicCommand.Play
+            "我要聽音樂", "我要听音乐", "放一首歌", "放首歌", "來首歌", "来首歌" -> MusicCommand.Play
             "暫停", "暂停", "暫停音樂", "暂停音乐", "暫停播放", "暂停播放",
-            "停止音樂", "停止音乐", "停止播放", "關掉音樂", "关掉音乐",
-            "關閉音樂", "关闭音乐", "把音樂關掉", "把音乐关掉",
+            "暫停撥放", "暂停拨放",
+            "停止音樂", "停止音乐", "停止播放", "停止撥放", "停止拨放",
+            "關掉音樂", "关掉音乐", "關閉音樂", "关闭音乐", "把音樂關掉", "把音乐关掉",
             "先暫停", "先暂停", "停一下" -> MusicCommand.Pause
             "下一首", "下一首歌", "切下一首", "切到下一首", "換下一首", "换下一首",
-            "跳下一首" -> MusicCommand.Next
+            "跳下一首",
+            "下一個", "下一个", "下一個影片", "下一个影片", "下一個視頻", "下一个视频",
+            "下一部", "下一部影片", "下一集",
+            "切下一個", "切下一个", "切到下一個", "切到下一个",
+            "換下一個", "换下一个", "跳下一個", "跳下一个", "跳到下一個", "跳到下一个",
+            "換下一部", "换下一部", "切下一部", "切下一部" -> MusicCommand.Next
             "上一首", "上一首歌", "切上一首", "切到上一首", "回上一首",
-            "換上一首", "换上一首" -> MusicCommand.Previous
+            "換上一首", "换上一首",
+            "上一個", "上一个", "上一個影片", "上一个影片", "上一個視頻", "上一个视频",
+            "上一部", "上一部影片", "上一集",
+            "切上一個", "切上一个", "切到上一個", "切到上一个",
+            "回上一個", "回上一个", "換上一個", "换上一个",
+            "換上一部", "换上一部", "回上一部", "回上一部" -> MusicCommand.Previous
             else -> searchCommand(withoutApp)
         }
     }

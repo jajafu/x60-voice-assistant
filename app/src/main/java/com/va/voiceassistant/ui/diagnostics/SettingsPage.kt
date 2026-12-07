@@ -557,13 +557,15 @@ internal fun SettingsPage(
                         ) {
                             Text("開啟${draft.musicAppName.ifBlank { "音樂 App" }}完成首次設定")
                         }
-                        if (draft.musicPackageName == AssistantSettings.DEFAULT_MUSIC_PACKAGE_NAME && !musicCabinFavoriteAccessGranted) {
-                            AppDetailText("一般播放、收藏與循環不需通知存取權；只有車機連不上播放器時的備用暫停才需要。")
-                            OutlinedButton(
-                                onClick = onOpenMusicCabinFavoriteAccess,
-                                modifier = Modifier.fillMaxWidth().padding(top = 10.dp).height(50.dp),
-                            ) { Text("開啟車機備用暫停通知存取權") }
-                        }
+                    }
+                    if (!musicCabinFavoriteAccessGranted) {
+                        AppDetailText("開啟通知存取權後，除了車機備用暫停，也能用語音控制 YouTube 等目前播放中的媒體 App（暫停、繼續播放、下一個、上一個）。")
+                        OutlinedButton(
+                            onClick = onOpenMusicCabinFavoriteAccess,
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp).height(50.dp),
+                        ) { Text("開啟媒體控制通知存取權") }
+                    } else {
+                        AppDetailText("已開啟通知存取權，可控制 YouTube 等目前播放中的媒體 App。")
                     }
                 }
             }

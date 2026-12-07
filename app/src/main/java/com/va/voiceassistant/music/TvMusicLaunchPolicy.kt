@@ -36,6 +36,7 @@ object TvMusicLaunchPolicy {
 
     fun isPlaybackStart(command: MusicCommand): Boolean = when (command) {
         MusicCommand.Play,
+        MusicCommand.ResumeMedia,
         MusicCommand.PlayFavorites,
         is MusicCommand.SearchAndPlay,
         is MusicCommand.PlayArtist -> true
@@ -44,5 +45,7 @@ object TvMusicLaunchPolicy {
 
     /** 不需網路搜尋的快速本機播放指令，冷啟動探測可用較短逾時。 */
     fun supportsFastColdProbe(command: MusicCommand): Boolean =
-        command == MusicCommand.Play || command == MusicCommand.PlayFavorites
+        command == MusicCommand.Play ||
+            command == MusicCommand.ResumeMedia ||
+            command == MusicCommand.PlayFavorites
 }

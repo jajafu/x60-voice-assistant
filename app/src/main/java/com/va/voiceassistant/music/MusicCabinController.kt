@@ -34,12 +34,21 @@ data class MusicActionResult(
     val message: String,
     val deferredMessage: String? = null,
     val confirmedPlayback: Boolean = false,
+    /** 確認恢復播放時略過 Follow Up，唸完簡短回覆後立刻恢復媒體播放。 */
+    val skipFollowUp: Boolean = false,
 )
 
 /** 調整音樂 App 自己音量的指令：目前只有走公開語音通道的 MusicCabin 支援。 */
 private val MusicCommand.isVolumeControl: Boolean
     get() = this == MusicCommand.VolumeUp || this == MusicCommand.VolumeDown ||
         this is MusicCommand.VolumeSet || this == MusicCommand.VolumeGet
+
+/** 通用媒體傳輸控制：當前景／最近活躍 App 為外部媒體（如 YouTube）時優先直接控制它。 */
+private val MusicCommand.isGenericMediaControl: Boolean
+    get() = this == MusicCommand.ResumeMedia ||
+        this == MusicCommand.Pause ||
+        this == MusicCommand.Next ||
+        this == MusicCommand.Previous
 
 interface MusicActionExecutor {
     suspend fun execute(command: MusicCommand): MusicActionResult
@@ -75,16 +84,24 @@ class MusicCabinController(
         voiceSender ?: OrderedBroadcastVoiceControlSender(appContext, musicPackageName)
     }
 
+    private val hasConfiguredMusicApp: Boolean =
+        musicPackageName.isNotBlank() && musicServiceName.isNotBlank()
+
     /**
      * MusicCabin（含 .gms／.debug 變體）走公開語音通道，不再用媒體連線；
-     * 其他播放器與車機 fallback 維持舊路。
+     * 其他播放器與車機／外部活躍媒體備援走 MediaSession 控制。
      */
     private val isVoiceControlPackage: Boolean =
-        musicPackageName == DEFAULT_PACKAGE_NAME || musicPackageName.startsWith("$DEFAULT_PACKAGE_NAME.")
+        hasConfiguredMusicApp &&
+            (musicPackageName == DEFAULT_PACKAGE_NAME || musicPackageName.startsWith("$DEFAULT_PACKAGE_NAME."))
 
-    /** 經 fallback 暫停的實際播放 session；resume 只對同一台做，避免誤開別的播放器。 */
+    /** 經 fallback 暫停或最近操作的外部播放 session；resume 只對同一台做，避免誤開別的播放器。 */
     @Volatile
     private var fallbackSession: MediaController? = null
+
+    /** 僅在確實由本輪 pauseForVoice() 按停（且 VoiceOrchestrator 將負責恢復）時為 true。 */
+    @Volatile
+    private var fallbackPausedByVoice: Boolean = false
 
     /** 最近一次成功透過語音通道暫停 MusicCabin 的時間，用來區分熱機與冷啟動。 */
     @Volatile
@@ -101,35 +118,47 @@ class MusicCabinController(
 
     override suspend fun pauseForVoice(): Boolean = withContext(Dispatchers.Main.immediate) {
         // 已持有 fallback 暫停時（例如 TTS 結束進 Follow Up 再次呼叫），保留引用並直接回 false。
-        // 已暫停的音樂會讓 isMusicActive 回 false；若走到下方清空，就會導致結束後無法恢復。
+        // 若剛執行「下一個／上一個」使該外部播放器開始載入或播放，直接將其按回 PAUSED（不等 isMusicActive）。
         fallbackSession?.let { held ->
-            if (runCatching { held.playbackState?.state }.getOrNull() == PlaybackState.STATE_PAUSED) {
+            val heldState = runCatching { held.playbackState?.state }.getOrNull()
+            if (heldState == PlaybackState.STATE_PAUSED) {
                 return@withContext false
             }
-            // 持有但已不在 PAUSED（使用者手動恢復或 session 失效）：丟掉舊引用，重新判斷。
-            fallbackSession = null
+            if (heldState == PlaybackState.STATE_PLAYING || heldState == PlaybackState.STATE_BUFFERING) {
+                if (pauseController(held)) {
+                    fallbackPausedByVoice = true
+                    return@withContext true
+                }
+            }
+            // 持有但已停止或無法暫停（使用者手動停止或 session 失效）：丟掉舊引用，重新判斷。
+            clearFallbackSession()
         }
-        // 沒播音樂就不綁 MusicCabin 服務，省掉一次無用的 MediaBrowser 連線。
+        // 沒播音樂就不綁服務，省掉無用的跨程序連線。
         // （已持有的 PAUSED 已在上方提前返回，此處不再清空，避免誤刪。）
         if (audioManager?.isMusicActive == false) {
             return@withContext false
         }
+        // 有通知存取權時先毫秒級確認是否由外部 App（如前景 YouTube）正在播放：
+        // 若是，直接暫停它而不必先發廣播喚醒或等待背景的 MusicCabin。
+        if (pauseExternalPlayingSession()) {
+            return@withContext true
+        }
         if (isVoiceControlPackage) return@withContext pauseMusicCabinForVoice()
-        if (pauseConfiguredApp()) {
-            fallbackSession = null
+        if (hasConfiguredMusicApp && pauseConfiguredApp()) {
+            clearFallbackSession()
             return@withContext true
         }
         pauseActiveSession()
     }
 
     /**
-     * 語音對話期間把 MusicCabin 暫停；對方沒在播（實際是別台在響）才沿用車機 fallback，
+     * 語音對話期間把 MusicCabin 暫停；對方沒在播（或未安裝）才沿用車機 fallback，
      * 被隱私開關擋下或出錯就回 false，讓 TTS 用 duck，不假稱已暫停。
      */
     private suspend fun pauseMusicCabinForVoice(): Boolean {
         var result = sendVoiceCommand(MusicCabinVoiceControl.COMMAND_PAUSE, null, VOICE_PAUSE_TIMEOUT_MS)
             ?: return false
-        if (result.status == "no_song") return pauseActiveSession()
+        if (result.status == "no_song" || result.status == "no_receiver") return pauseActiveSession()
         if (result.status != "timeout") return result.ok
         // 逾時：進入前呼叫端已確認音樂在播，期間唯一動作者就是這則暫停廣播；
         // 音樂已停即視同暫停生效（回 true 讓對話結束後排程恢復），避免音樂卡在暫停。
@@ -139,7 +168,7 @@ class MusicCabinController(
         // 仍在播：可能只是回得慢，再送一次（對方多半已被第一次廣播喚起）。
         result = sendVoiceCommand(MusicCabinVoiceControl.COMMAND_PAUSE, null, VOICE_PAUSE_TIMEOUT_MS)
             ?: return false
-        if (result.status == "no_song") return pauseActiveSession()
+        if (result.status == "no_song" || result.status == "no_receiver") return pauseActiveSession()
         if (result.status == "timeout" && audioManager?.isMusicActive == false) return true
         return result.ok
     }
@@ -170,46 +199,24 @@ class MusicCabinController(
         }
     }
 
-    /**
-     * 設定裡的 App 連不上時的車機 fallback：對實際在播的 session 下暫停。
-     *
-     * 車機原生播放器多半不公開 `MediaBrowserService`，只能走這條路。
-     * 需要通知存取權；沒授權就回 false 維持舊行為（TTS duck），不假稱已暫停。
-     * 只有確認進 PAUSED 才算成功並記住 controller；直接停掉或不理的播放器不碰，
-     * 避免結束後誤把別的聲音打開。
-     */
-    private suspend fun pauseActiveSession(): Boolean {
-        if (!MusicCabinFavoriteAccess.isGranted(appContext)) {
-            fallbackSession = null
-            return false
-        }
+    /** 喚醒當下優先暫停外部正在播放的 App（如前景 YouTube），排除設定中的音樂 App。 */
+    private suspend fun pauseExternalPlayingSession(): Boolean {
+        if (!MusicCabinFavoriteAccess.isGranted(appContext)) return false
         val paused = try {
             withTimeoutOrNull(VOICE_CONTROL_TIMEOUT_MS) {
-                val manager = appContext.getSystemService(MediaSessionManager::class.java)
-                    ?: return@withTimeoutOrNull false
-                val component = ComponentName(appContext, MusicCabinFavoriteListenerService::class.java)
-                val sessions = manager.getActiveSessions(component)
-                // snapshots 與 sessions 同順序：用索引取 token，避免同套件多 session 時拿到錯誤的那一台。
-                val snapshots = sessions.map {
-                    ActiveSessionSnapshot(
-                        it.packageName,
-                        it.playbackState?.state ?: PlaybackState.STATE_NONE,
-                    )
-                }
-                val pickedIndex = ActiveSessionPicker.playingIndex(snapshots)
-                    ?: return@withTimeoutOrNull false
+                val sessions = activeSessions() ?: return@withTimeoutOrNull false
+                val snapshots = sessions.toSnapshots()
+                val pickedIndex = ActiveSessionPicker.externalPlayingIndex(
+                    sessions = snapshots,
+                    selfPackageName = appContext.packageName,
+                    configuredMusicPackage = musicPackageName.takeIf { hasConfiguredMusicApp },
+                ) ?: return@withTimeoutOrNull false
                 val token = sessions.getOrNull(pickedIndex)?.sessionToken
                     ?: return@withTimeoutOrNull false
                 val controller = MediaController(appContext, token)
-                if (!supports(controller.playbackState, PlaybackState.ACTION_PAUSE)) {
-                    return@withTimeoutOrNull false
-                }
-                controller.transportControls.pause()
-                val paused = awaitState(controller, PAUSE_CONFIRM_TIMEOUT_MS) {
-                    it?.state == PlaybackState.STATE_PAUSED
-                }
-                if (paused) {
+                if (pauseController(controller)) {
                     fallbackSession = controller
+                    fallbackPausedByVoice = true
                     true
                 } else {
                     false
@@ -220,15 +227,83 @@ class MusicCabinController(
         } catch (_: Exception) {
             false
         }
-        if (!paused) fallbackSession = null
         return paused
+    }
+
+    private suspend fun pauseController(controller: MediaController): Boolean {
+        if (!supportsPause(controller.playbackState)) return false
+        controller.transportControls.pause()
+        return awaitState(controller, PAUSE_CONFIRM_TIMEOUT_MS) {
+            it?.state == PlaybackState.STATE_PAUSED
+        }
+    }
+
+    private fun activeSessions(): List<MediaController>? {
+        val manager = appContext.getSystemService(MediaSessionManager::class.java) ?: return null
+        val component = ComponentName(appContext, MusicCabinFavoriteListenerService::class.java)
+        return manager.getActiveSessions(component)
+    }
+
+    private fun List<MediaController>.toSnapshots(): List<ActiveSessionSnapshot> = map {
+        ActiveSessionSnapshot(
+            it.packageName,
+            it.playbackState?.state ?: PlaybackState.STATE_NONE,
+        )
+    }
+
+    /**
+     * 設定裡的 App 連不上時的車機 fallback：對實際在播的 session 下暫停。
+     *
+     * 車機原生播放器多半不公開 `MediaBrowserService`，只能走這條路。
+     * 需要通知存取權；沒授權就回 false 維持舊行為（TTS duck），不假稱已暫停。
+     * 只有確認進 PAUSED 才算成功並記住 controller；直接停掉或不理的播放器不碰，
+     * 避免結束後誤把別的聲音打開。
+     */
+    private suspend fun pauseActiveSession(): Boolean {
+        if (!MusicCabinFavoriteAccess.isGranted(appContext)) {
+            clearFallbackSession()
+            return false
+        }
+        val paused = try {
+            withTimeoutOrNull(VOICE_CONTROL_TIMEOUT_MS) {
+                val sessions = activeSessions() ?: return@withTimeoutOrNull false
+                // snapshots 與 sessions 同順序：用索引取 token，避免同套件多 session 時拿到錯誤的那一台。
+                val snapshots = sessions.toSnapshots()
+                val pickedIndex = ActiveSessionPicker.playingIndex(
+                    sessions = snapshots,
+                    excludedPackages = setOf(appContext.packageName),
+                ) ?: return@withTimeoutOrNull false
+                val token = sessions.getOrNull(pickedIndex)?.sessionToken
+                    ?: return@withTimeoutOrNull false
+                val controller = MediaController(appContext, token)
+                if (pauseController(controller)) {
+                    fallbackSession = controller
+                    fallbackPausedByVoice = true
+                    true
+                } else {
+                    false
+                }
+            } ?: false
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            false
+        }
+        if (!paused) clearFallbackSession()
+        return paused
+    }
+
+    private fun clearFallbackSession() {
+        fallbackSession = null
+        fallbackPausedByVoice = false
     }
 
     override suspend fun resumeAfterVoice(): Boolean = withContext(Dispatchers.Main.immediate) {
         // 這輪暫停的是 fallback 那台，就只恢復它；設定裡的 App 沒被我們暫停，不能順手打開。
         if (fallbackSession != null) return@withContext resumeActiveSession()
         if (isVoiceControlPackage) return@withContext resumeMusicCabinAfterVoice()
-        resumeConfiguredApp()
+        if (hasConfiguredMusicApp) return@withContext resumeConfiguredApp()
+        false
     }
 
     /** 只在剛才暫停成功後呼叫；隊列還在所以不會誤觸空隊列播喜愛。
@@ -273,9 +348,10 @@ class MusicCabinController(
                 }
                 // 對話期間使用者改播另一台時放棄自動恢復，避免兩台疊播。
                 if (hasOtherPlaying()) return@withTimeoutOrNull false
+                if (!supportsPlay(controller.playbackState)) return@withTimeoutOrNull false
                 controller.transportControls.play()
                 awaitState(controller, RESUME_CONFIRM_TIMEOUT_MS) {
-                    it?.state == PlaybackState.STATE_PLAYING
+                    it?.state == PlaybackState.STATE_PLAYING || it?.state == PlaybackState.STATE_BUFFERING
                 }
             } ?: false
         } catch (cancelled: CancellationException) {
@@ -284,7 +360,7 @@ class MusicCabinController(
             return false
         } finally {
             // 不論成功、逾時或已被使用者手動恢復，都不再持有，避免之後誤開別的聲音。
-            fallbackSession = null
+            clearFallbackSession()
         }
     }
 
@@ -317,6 +393,7 @@ class MusicCabinController(
     override suspend fun stopForClose(): Boolean = withContext(Dispatchers.Main.immediate) {
         if (fallbackSession != null) return@withContext stopFallbackSession()
         if (isVoiceControlPackage) return@withContext stopMusicCabin()
+        if (!hasConfiguredMusicApp) return@withContext false
         try {
             withTimeoutOrNull(VOICE_CONTROL_TIMEOUT_MS) {
                 val browser = connect()
@@ -389,7 +466,7 @@ class MusicCabinController(
         } catch (_: Exception) {
             return false
         } finally {
-            fallbackSession = null
+            clearFallbackSession()
         }
     }
 
@@ -415,6 +492,19 @@ class MusicCabinController(
     }.getOrDefault(false)
 
     override suspend fun execute(command: MusicCommand): MusicActionResult = withContext(Dispatchers.Main.immediate) {
+        if (command.isGenericMediaControl) {
+            executeExternalMediaIfApplicable(command)?.let { return@withContext it }
+        }
+        if (!hasConfiguredMusicApp) {
+            return@withContext when {
+                command.isGenericMediaControl && !MusicCabinFavoriteAccess.isGranted(appContext) ->
+                    MusicActionResult("要控制目前播放中的媒體，請先在設定頁開啟通知存取權或選擇音樂 App。")
+                command.isGenericMediaControl ->
+                    MusicActionResult("目前沒有正在播放或可控制的媒體。")
+                else ->
+                    MusicActionResult("尚未在設定頁選擇音樂 App。")
+            }
+        }
         if (command == MusicCommand.Open) {
             return@withContext MusicAppLaunchReplyFormatter.explicitOpen(
                 appLauncher.openOrNotify(),
@@ -425,9 +515,19 @@ class MusicCabinController(
         if (command.isVolumeControl && !isVoiceControlPackage) {
             return@withContext MusicActionResult("$musicAppName 不支援用語音調整 App 內音量。")
         }
-        if (isVoiceControlPackage) return@withContext executeViaVoiceControl(command)
+        if (isVoiceControlPackage) {
+            val result = executeViaVoiceControl(command)
+            if (TvMusicLaunchPolicy.isPlaybackStart(command) && result.confirmedPlayback) {
+                clearFallbackSession()
+            }
+            return@withContext result
+        }
         try {
-            executeConnected(command)
+            val result = executeConnected(command)
+            if (TvMusicLaunchPolicy.isPlaybackStart(command) && result.confirmedPlayback) {
+                clearFallbackSession()
+            }
+            result
         } catch (_: TimeoutCancellationException) {
             if (command == MusicCommand.RepeatOne || command == MusicCommand.RepeatOff ||
                 command == MusicCommand.RepeatAll || command == MusicCommand.RepeatState
@@ -450,6 +550,143 @@ class MusicCabinController(
             } else if (command == MusicCommand.SaveCurrent || command == MusicCommand.RemoveCurrent) {
                 MusicActionResult("無法確認 MusicCabin 收藏狀態，請到 App 確認結果。")
             } else launchForPlaybackSetup(command)
+        }
+    }
+
+    /**
+     * 通用媒體控制（暫停／繼續播放／下一個／上一個）的外部活躍媒體路徑：
+     * 1. 優先控制本輪喚醒時暫停的 `fallbackSession`（如前景 YouTube）；
+     * 2. 否則在已授與通知存取權時，查詢 `MediaSessionManager` 最近活躍的外部 session；
+     * 3. 若當前最活躍的是設定中的音樂 App 或沒有外部 session，回 `null` 交回音樂 App 處理。
+     */
+    private suspend fun executeExternalMediaIfApplicable(command: MusicCommand): MusicActionResult? {
+        val held = fallbackSession
+        if (held != null) {
+            val heldState = runCatching { held.playbackState?.state }.getOrNull()
+            if (heldState != null && heldState !in setOf(
+                    PlaybackState.STATE_NONE,
+                    PlaybackState.STATE_STOPPED,
+                    PlaybackState.STATE_ERROR,
+                )
+            ) {
+                return controlExternalSession(held, command, pausedByVoice = fallbackPausedByVoice)
+            }
+            clearFallbackSession()
+        }
+        if (!MusicCabinFavoriteAccess.isGranted(appContext)) return null
+        val targetController = runCatching {
+            val sessions = activeSessions() ?: return null
+            val index = ActiveSessionPicker.externalControlIndex(
+                sessions = sessions.toSnapshots(),
+                selfPackageName = appContext.packageName,
+                configuredMusicPackage = musicPackageName.takeIf { hasConfiguredMusicApp },
+            ) ?: return null
+            val token = sessions.getOrNull(index)?.sessionToken ?: return null
+            MediaController(appContext, token)
+        }.getOrNull() ?: return null
+        return controlExternalSession(targetController, command, pausedByVoice = false)
+    }
+
+    private suspend fun controlExternalSession(
+        controller: MediaController,
+        command: MusicCommand,
+        pausedByVoice: Boolean,
+    ): MusicActionResult {
+        val state = runCatching { controller.playbackState }.getOrNull()
+        val controls = controller.transportControls
+        val currentTitle = runCatching {
+            controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+
+        return when (command) {
+            MusicCommand.Pause -> {
+                if (state?.state == PlaybackState.STATE_PAUSED) {
+                    clearFallbackSession()
+                    return MusicActionResult(if (pausedByVoice) "好的，已暫停播放。" else "目前已經暫停了。")
+                }
+                if (!supportsPause(state)) return MusicActionResult("目前沒有可暫停的媒體。")
+                controls.pause()
+                val paused = awaitState(controller, PLAYBACK_WAIT_MS) { it?.state == PlaybackState.STATE_PAUSED }
+                if (paused) {
+                    clearFallbackSession()
+                    MusicActionResult("好的，已暫停播放。")
+                } else {
+                    MusicActionResult("已送出暫停指令，但還沒確認媒體暫停。")
+                }
+            }
+            MusicCommand.ResumeMedia -> {
+                if (state?.state == PlaybackState.STATE_PLAYING) {
+                    return MusicReplyFormatter.externalMediaResumed(currentTitle)
+                }
+                if (!supportsPlay(state)) return MusicActionResult("現在還無法繼續播放。")
+                // 僅在確定由本輪 pauseForVoice() 按停（VoiceOrchestrator 必會負責恢復）時才保持按住、
+                // 唸完簡短回覆立刻跳過 Follow Up 並恢復，避免先送 play 再暫停又再 play 造成聲音閃爍。
+                if (pausedByVoice && state?.state == PlaybackState.STATE_PAUSED) {
+                    return MusicReplyFormatter.externalMediaResumed(currentTitle)
+                }
+                controls.play()
+                val playing = awaitState(controller, PLAYBACK_WAIT_MS) {
+                    it?.state == PlaybackState.STATE_PLAYING || it?.state == PlaybackState.STATE_BUFFERING
+                }
+                if (playing) {
+                    clearFallbackSession()
+                    val refreshedTitle = runCatching {
+                        controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+                    }.getOrNull() ?: currentTitle
+                    MusicReplyFormatter.externalMediaResumed(refreshedTitle)
+                } else {
+                    MusicActionResult("已送出播放指令，但還沒確認媒體開始。")
+                }
+            }
+            MusicCommand.Next, MusicCommand.Previous -> {
+                val next = command == MusicCommand.Next
+                val action = if (next) PlaybackState.ACTION_SKIP_TO_NEXT else PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                if (!supports(state, action)) {
+                    return MusicActionResult("目前沒有可切換的${if (next) "下一個" else "上一個"}項目。")
+                }
+                val oldId = runCatching {
+                    controller.metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+                }.getOrNull()
+                val oldTitle = currentTitle
+                val oldPosition = state?.position ?: -1L
+                if (next) controls.skipToNext() else controls.skipToPrevious()
+                var trackChanged = false
+                var restartedCurrent = false
+                val confirmed = awaitState(controller, PLAYBACK_WAIT_MS) { updated ->
+                    val newId = runCatching {
+                        controller.metadata?.getString(MediaMetadata.METADATA_KEY_MEDIA_ID)
+                    }.getOrNull()
+                    val newTitle = runCatching {
+                        controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                    val changed = (newId != null && newId != oldId) || (newTitle != null && newTitle != oldTitle)
+                    if (changed) {
+                        trackChanged = true
+                        true
+                    } else if (!next && oldPosition >= PREVIOUS_RESTART_MIN_POSITION_MS &&
+                        (updated?.position ?: -1L) in 0L..PREVIOUS_RESTART_MAX_POSITION_MS
+                    ) {
+                        restartedCurrent = true
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (confirmed) {
+                    fallbackSession = controller
+                    val newTitle = runCatching {
+                        controller.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE)?.takeIf { it.isNotBlank() }
+                    }.getOrNull()
+                    MusicReplyFormatter.externalMediaSkipped(
+                        next = next,
+                        title = newTitle,
+                        restartedCurrent = !trackChanged && restartedCurrent,
+                    )
+                } else {
+                    MusicActionResult("已送出切換指令，但還沒確認內容變更。")
+                }
+            }
+            else -> error("Unexpected external media command: $command")
         }
     }
 
@@ -578,7 +815,8 @@ class MusicCabinController(
         ) {
             return MusicActionResult("目前無法連接$musicAppName，循環設定沒有變更。")
         }
-        if (command !is MusicCommand.Play && command !is MusicCommand.SearchAndPlay &&
+        if (command !is MusicCommand.Play && command !is MusicCommand.ResumeMedia &&
+            command !is MusicCommand.SearchAndPlay &&
             command !is MusicCommand.PlayArtist && command != MusicCommand.PlayFavorites
         ) {
             return MusicActionResult("還沒連上$musicAppName，請先播放一首歌。")
@@ -652,11 +890,11 @@ class MusicCabinController(
             MusicCommand.SaveCurrent -> return changeCurrentFavorite(browser, controller, shouldBeLiked = true)
             MusicCommand.RemoveCurrent -> return changeCurrentFavorite(browser, controller, shouldBeLiked = false)
             MusicCommand.PlayFavorites -> return playFavorites(browser, controller)
-            MusicCommand.Play -> {
+            MusicCommand.Play, MusicCommand.ResumeMedia -> {
                 if (state?.state == PlaybackState.STATE_PLAYING) {
                     return nowPlaying(command, controller.metadata)
                 }
-                if (!supports(state, PlaybackState.ACTION_PLAY)) return MusicActionResult("現在還無法播放音樂。")
+                if (!supportsPlay(state)) return MusicActionResult("現在還無法播放音樂。")
                 controls.play()
                 if (awaitState(controller, PLAYBACK_WAIT_MS) { it?.state == PlaybackState.STATE_PLAYING }) {
                     return nowPlaying(command, controller.metadata)
@@ -955,6 +1193,12 @@ class MusicCabinController(
     private fun supports(state: PlaybackState?, action: Long): Boolean =
         state != null && state.actions and action != 0L
 
+    private fun supportsPause(state: PlaybackState?): Boolean =
+        supports(state, PlaybackState.ACTION_PAUSE) || supports(state, PlaybackState.ACTION_PLAY_PAUSE)
+
+    private fun supportsPlay(state: PlaybackState?): Boolean =
+        supports(state, PlaybackState.ACTION_PLAY) || supports(state, PlaybackState.ACTION_PLAY_PAUSE)
+
     private suspend fun awaitState(
         controller: MediaController,
         timeoutMs: Long,
@@ -996,6 +1240,8 @@ class MusicCabinController(
         private const val PAUSE_CONFIRM_TIMEOUT_MS = 900L
         private const val RESUME_CONFIRM_TIMEOUT_MS = 1_500L
         private const val PLAYBACK_WAIT_MS = 4_000L
+        private const val PREVIOUS_RESTART_MIN_POSITION_MS = 3_000L
+        private const val PREVIOUS_RESTART_MAX_POSITION_MS = 2_500L
         private const val SEARCH_WAIT_MS = 20_000L
         private const val REPEAT_CONFIRM_TIMEOUT_MS = 3_000L
         private const val REPEAT_STEP_TIMEOUT_MS = 1_000L

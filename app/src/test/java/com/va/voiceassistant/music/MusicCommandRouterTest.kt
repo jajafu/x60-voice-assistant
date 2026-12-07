@@ -80,6 +80,35 @@ class MusicCommandRouterTest {
         assertEquals(MusicCommand.Previous, MusicCommandRouter.parse("請回上一首"))
     }
 
+    @Test fun `routes generic resume and video skip phrases separately from music app play`() {
+        listOf(
+            "播放", "撥放", "繼續播放", "繼續撥放", "恢復播放", "恢復撥放", "繼續播", "請幫我繼續撥放",
+        ).forEach { phrase ->
+            assertEquals(phrase, MusicCommand.ResumeMedia, MusicCommandRouter.parse(phrase))
+        }
+        // 明確點名音樂 App 或說聽歌／放歌／播放音樂時維持走設定的音樂 App（Play）。
+        listOf(
+            "播放音樂", "放歌", "聽歌", "MusicCabin 繼續播放", "在 MusicCabin 播放",
+        ).forEach { phrase ->
+            assertEquals(phrase, MusicCommand.Play, MusicCommandRouter.parse(phrase))
+        }
+        assertEquals(MusicCommand.Pause, MusicCommandRouter.parse("暫停撥放"))
+        listOf(
+            "下一個", "下一个", "下一個影片", "下一部", "換下一個", "切到下一個", "跳下一個", "下一集",
+        ).forEach { phrase ->
+            assertEquals(phrase, MusicCommand.Next, MusicCommandRouter.parse(phrase))
+        }
+        listOf(
+            "上一個", "上一个", "上一個影片", "上一部", "回上一個", "切到上一個", "換上一個", "上一集",
+        ).forEach { phrase ->
+            assertEquals(phrase, MusicCommand.Previous, MusicCommandRouter.parse(phrase))
+        }
+        // 一般對話不可誤觸切換或續播。
+        assertNull(MusicCommandRouter.parse("下一個問題是什麼"))
+        assertNull(MusicCommandRouter.parse("不要下一個"))
+        assertNull(MusicCommandRouter.parse("可以繼續播放嗎"))
+    }
+
     @Test fun `routes MusicCabin favorite requests without treating them as song searches`() {
         assertEquals(MusicCommand.SaveCurrent, MusicCommandRouter.parse("收藏"))
         assertEquals(MusicCommand.SaveCurrent, MusicCommandRouter.parse("請收藏這首歌"))

@@ -595,6 +595,71 @@ class VoiceOrchestratorTest {
         } finally { dispose(f) }
     }
 
+    /** 喚醒暫停外部媒體後說「繼續撥放」：簡短確認後略過 Follow Up，立刻回到待命並恢復播放。 */
+    @Test fun `confirmed resume media skips follow up and immediately resumes held playback`() = runTest {
+        val music = FakeMusic(
+            pauseResult = true,
+            executeResult = MusicActionResult(
+                message = "好的，已繼續播放。",
+                deferredMessage = "好的，繼續播放。",
+                confirmedPlayback = true,
+                skipFollowUp = true,
+            ),
+        )
+        val f = Fixture(backgroundScope, text = "繼續撥放", followUpSeconds = 5, music = music)
+        try {
+            startListening(f)
+            f.utterance()
+            runCurrent()
+            assertEquals(listOf(MusicCommand.ResumeMedia), music.commands)
+            assertEquals(listOf("好的，繼續播放。"), f.output.spoken)
+            // 直接回 IDLE_KWS（未進 Follow Up），並立即呼叫 resumeAfterVoice 恢復播放。
+            assertEquals(VoiceState.IDLE_KWS, f.voice.state.value)
+            assertEquals(1, music.resumeCalls)
+        } finally { dispose(f) }
+    }
+
+    /** 原本已手動暫停時說「繼續撥放」：不再二次暫停，簡短確認後略過 Follow Up 直接回到待命。 */
+    @Test fun `confirmed resume media without existing hold skips follow up without re-pausing`() = runTest {
+        val music = FakeMusic(
+            pauseResult = false,
+            activeExternalMedia = false,
+            executeResult = MusicActionResult(
+                message = "好的，已繼續播放。",
+                deferredMessage = "好的，繼續播放。",
+                confirmedPlayback = true,
+                skipFollowUp = true,
+            ),
+        )
+        val f = Fixture(backgroundScope, text = "繼續撥放", followUpSeconds = 5, music = music)
+        try {
+            startListening(f)
+            f.utterance()
+            runCurrent()
+            assertEquals(listOf(MusicCommand.ResumeMedia), music.commands)
+            assertEquals(0, music.pauseCalls)
+            assertEquals(0, music.resumeCalls)
+            assertEquals(VoiceState.IDLE_KWS, f.voice.state.value)
+        } finally { dispose(f) }
+    }
+
+    /** 繼續播放未確認成功（例如沒開權限或無活躍媒體）時，保留 Follow Up 方便使用者接續下指令。 */
+    @Test fun `unconfirmed resume media keeps follow up active`() = runTest {
+        val music = FakeMusic(
+            pauseResult = false,
+            activeExternalMedia = false,
+            executeResult = MusicActionResult("目前沒有正在播放或可控制的媒體。", confirmedPlayback = false),
+        )
+        val f = Fixture(backgroundScope, text = "繼續撥放", followUpSeconds = 5, music = music)
+        try {
+            startListening(f)
+            f.utterance()
+            runCurrent()
+            assertEquals(listOf(MusicCommand.ResumeMedia), music.commands)
+            assertEquals(VoiceState.FOLLOW_UP, f.voice.state.value)
+        } finally { dispose(f) }
+    }
+
     /** 音量指令不該動到音樂的暫停狀態，因為它不是播放控制。 */
     @Test fun `music volume commands do not disturb the music hold state`() = runTest {
         val music = FakeMusic()
@@ -1113,6 +1178,7 @@ class VoiceOrchestratorTest {
         private val pauseResult: Boolean = false,
         private val failure: Throwable? = null,
         private val activeExternalMedia: Boolean = true,
+        private val executeResult: MusicActionResult = MusicActionResult("本機播放結果。"),
     ) : MusicActionExecutor {
         val commands = mutableListOf<MusicCommand>()
         @Volatile var pauseCalls = 0
@@ -1123,7 +1189,7 @@ class VoiceOrchestratorTest {
         override suspend fun execute(command: MusicCommand): MusicActionResult {
             commands += command
             failure?.let { throw it }
-            return MusicActionResult("本機播放結果。")
+            return executeResult
         }
         override suspend fun pauseForVoice(): Boolean {
             pauseCalls++
