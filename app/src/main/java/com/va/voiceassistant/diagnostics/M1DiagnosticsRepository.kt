@@ -152,6 +152,27 @@ object M1DiagnosticsRepository {
         log("MUSIC_VOICE", detail = "command=$command,status=$status,elapsed=${elapsedMs}ms")
     }
 
+    /** 喚醒回覆階段耗時拆解（不含語音或文字內容），供診斷追蹤「我在」與音樂暫停延遲。 */
+    fun recordWakeAckTiming(ttsMs: Long, holdMs: Long, totalMs: Long, prestarted: Boolean) {
+        log(
+            "WAKE_ACK_TIMING",
+            detail = "tts=${ttsMs}ms,hold=${holdMs}ms,total=${totalMs}ms,prestart=$prestarted",
+        )
+    }
+
+    /** 系統語音辨識進入就緒（onReadyForSpeech）時的冷啟動耗時拆解。 */
+    fun recordAsrReadyTiming(coldStartMs: Long, sinceAckMs: Long, prestarted: Boolean) {
+        log(
+            "ASR_READY_TIMING",
+            detail = "coldStart=${coldStartMs}ms,sinceAck=${sinceAckMs}ms,prestart=$prestarted",
+        )
+    }
+
+    /** 預啟動期間因系統辨識極快而偵測到喚醒語音自錄，已作廢並改採乾淨重啟。 */
+    fun recordAsrPrestartRestart(reason: String) {
+        log("ASR_PRESTART_RESTART", detail = reason)
+    }
+
     fun onAudioFrame() {
         audioFrames.incrementAndGet()
     }

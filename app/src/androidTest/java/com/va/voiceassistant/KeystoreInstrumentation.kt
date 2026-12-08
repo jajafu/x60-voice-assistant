@@ -10,11 +10,16 @@ import android.media.session.PlaybackState
 import android.os.Bundle
 import com.va.voiceassistant.asr.AsrResult
 import com.va.voiceassistant.asr.SpeechRecognizerEngine
+import com.va.voiceassistant.asr.SystemSpeechRecognizerEngine
+import com.va.voiceassistant.asr.SystemSpeechRecognizerSupport
+import com.va.voiceassistant.audio.AudioCaptureEngine
 import com.va.voiceassistant.audio.AudioFrame
 import com.va.voiceassistant.audio.AudioInputEngine
 import com.va.voiceassistant.audio.BoundedAudioFrameQueue
 import com.va.voiceassistant.audio.WakeAcknowledgement
+import com.va.voiceassistant.audio.WakeAcknowledgementPlayer
 import com.va.voiceassistant.data.AssistantSettings
+import com.va.voiceassistant.diagnostics.M1DiagnosticsRepository
 import com.va.voiceassistant.kws.SherpaWakeWordEngine
 import com.va.voiceassistant.kws.WakeWordEngine
 import com.va.voiceassistant.music.MusicCabinController
@@ -25,12 +30,22 @@ import com.va.voiceassistant.music.MusicCommandRouter
 import com.va.voiceassistant.orchestration.VoiceOrchestrator
 import com.va.voiceassistant.orchestration.VoiceState
 import com.va.voiceassistant.security.AndroidKeystoreSecretStore
+import com.va.voiceassistant.tts.AndroidTtsEngine
+import com.va.voiceassistant.tts.PcmAudioGain
 import com.va.voiceassistant.tts.SpeechOutputEngine
 import com.va.voiceassistant.tts.TtsStatus
 import com.va.voiceassistant.vad.SpeechEndpointConfig
 import com.va.voiceassistant.vad.SpeechEndpointDetector
 import com.va.voiceassistant.vad.VadEngine
 import com.va.voiceassistant.vad.VadObservation
+import android.os.SystemClock
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +91,10 @@ class KeystoreInstrumentation : Instrumentation() {
     }
 
     override fun onStart() {
+        if (mode == "measure_wake_latency") {
+            testMeasureWakeLatency()
+            return
+        }
         if (mode == "simulate_voice_command") {
             testSimulatedVoiceCommand()
             return
@@ -449,6 +468,246 @@ class KeystoreInstrumentation : Instrumentation() {
         } catch (error: Throwable) {
             results.putString("musiccabin_voice_interruption", "FAIL:$stage:${error.javaClass.simpleName}:${error.message}")
             finish(Activity.RESULT_CANCELED, results)
+        }
+    }
+
+    /**
+     * 辦公室靜音真機量測：不發出外放聲音、無需開口說話，透過觸發模擬喚醒詞事件，
+     * 完整執行真實 AudioCaptureEngine + AndroidTtsEngine(volume=0) + SystemSpeechRecognizerEngine + VoiceOrchestrator，
+     * 對照「無預啟動（1.1.8 基準）」與「1.1.9 方案 1+2 連續多輪」之『我在』播完到提示音（onReadyForSpeech）實測毫秒數。
+     */
+    private fun testMeasureWakeLatency() {
+        val results = Bundle()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            runBlocking {
+                val probe = SystemSpeechRecognizerSupport.probe(targetContext)
+                val confirmed = probe as? SystemSpeechRecognizerSupport.SystemRecognitionProbe.Confirmed
+                check(confirmed != null) { "system ASR probe failed: $probe" }
+                results.putString("asr_language", confirmed.language)
+
+                // 1) 量測本機系統 TTS 合成「我在」的原始 WAV 長度 vs 方案 1 靜音裁切後長度（完全靜音，不播音），
+                //    並順便直接探測 vivo V2458A 上 AudioTrack MODE_STATIC 的 playbackHeadPosition 真實行為！
+                val silentSettings = AssistantSettings(ttsVolume = 0.0f)
+                val (rawWavMs, trimmedWavMs, trackProbeInfo) = probeRawWavAndStaticTrack(silentSettings.wakeAcknowledgement)
+                results.putLong("raw_wav_ms", rawWavMs)
+                results.putLong("trimmed_wav_ms", trimmedWavMs)
+                results.putLong("silence_trimmed_ms", (rawWavMs - trimmedWavMs).coerceAtLeast(0L))
+                results.putString("static_track_probe", trackProbeInfo)
+
+                // 2) 實測跑 A 組（基準：無預啟動，模擬 1.1.8 等「我在」播完才 startListening）2 輪，
+                //    再跑 B 組（1.1.9 方案 1+2：含裁切靜音、MODE_STATIC 與自適應重疊預啟動）3 輪。
+                //    每組使用獨立 AndroidTtsEngine（因為 VoiceOrchestrator.close() 會關閉傳入的 speechOutput）。
+                suspend fun runBatch(label: String, enablePrestart: Boolean, rounds: Int) {
+                    val ttsEngine = AndroidTtsEngine(targetContext, silentSettings)
+                    val ttsStatus = ttsEngine.initialize()
+                    results.putString("${label}_tts_status", "${ttsStatus.available}/${ttsStatus.engine}/${ttsStatus.voice}")
+                    if (ttsStatus.available) {
+                        ttsEngine.prewarmPhrase(silentSettings.wakeAcknowledgement)
+                    }
+
+                    val wakeTrigger = AtomicBoolean(false)
+                    val readyAtMs = AtomicLong(-1L)
+                    var readyLatch = CountDownLatch(1)
+                    val realSystemAsr = SystemSpeechRecognizerEngine(
+                        context = targetContext,
+                        waitForSpeechMs = 5_000L,
+                        maxUtteranceMs = 20_000L,
+                        language = confirmed.language,
+                        onReadyForSpeech = {
+                            readyAtMs.set(SystemClock.elapsedRealtime())
+                            readyLatch.countDown()
+                        },
+                    )
+                    val asrForRun: SpeechRecognizerEngine = if (enablePrestart) {
+                        realSystemAsr
+                    } else {
+                        object : SpeechRecognizerEngine by realSystemAsr {
+                            override fun recommendedPrestartDelayMs(): Long? = null
+                            override fun prestartListening(playReadyCue: Boolean, waitForSpeechTimeoutMs: Long?): Boolean = false
+                            override fun onAcknowledgementCompleted() = Unit
+                        }
+                    }
+                    val audio = AudioCaptureEngine(
+                        context = targetContext,
+                        preferredAudioSource = silentSettings.wakeAudioSource,
+                        onFrame = {},
+                        onDroppedFrame = {},
+                        onReadError = { _, _ -> },
+                        onFatalError = { _, _ -> },
+                    )
+                    val ackDoneAtMs = AtomicLong(-1L)
+                    val silentAck = object : WakeAcknowledgement {
+                        override suspend fun playAndAwait(speechOutput: SpeechOutputEngine?, response: String) {
+                            if (speechOutput != null) {
+                                speechOutput.speak(response)
+                            }
+                            ackDoneAtMs.set(SystemClock.elapsedRealtime())
+                        }
+                        override fun release() = Unit
+                    }
+                    val orchestrator = VoiceOrchestrator(
+                        scope = scope,
+                        audio = audio,
+                        kws = object : WakeWordEngine {
+                            override fun accept(frame: AudioFrame): Boolean = wakeTrigger.compareAndSet(true, false)
+                            override fun reset() = Unit
+                            override fun close() = Unit
+                        },
+                        vad = object : VadEngine {
+                            override fun accept(frame: AudioFrame) = VadObservation(false)
+                            override fun reset() = Unit
+                            override fun close() = Unit
+                        },
+                        asr = asrForRun,
+                        acknowledgementPlayer = silentAck,
+                        endpointDetector = SpeechEndpointDetector(SpeechEndpointConfig()),
+                        settings = silentSettings,
+                        speechOutput = if (ttsStatus.available) ttsEngine else null,
+                        audioResumeDelayMs = 300L,
+                    )
+                    try {
+                        M1DiagnosticsRepository.clearDiagnostics()
+                        orchestrator.start()
+                        withTimeout(5_000L) { orchestrator.state.first { it == VoiceState.IDLE_KWS } }
+                        delay(300L)
+
+                        for (round in 1..rounds) {
+                            readyAtMs.set(-1L)
+                            ackDoneAtMs.set(-1L)
+                            readyLatch = CountDownLatch(1)
+                            val wakeStartedMs = SystemClock.elapsedRealtime()
+                            wakeTrigger.set(true)
+
+                            val gotReady = readyLatch.await(8, TimeUnit.SECONDS)
+                            val readyTime = readyAtMs.get()
+                            val ackTime = ackDoneAtMs.get()
+                            val wakeToReady = if (gotReady && readyTime > 0) readyTime - wakeStartedMs else -1L
+                            val ackToReady = if (gotReady && readyTime > 0 && ackTime > 0) readyTime - ackTime else -1L
+                            val ttsTime = if (ackTime > 0) ackTime - wakeStartedMs else -1L
+                            results.putString(
+                                "${label}_r$round",
+                                "gotReady=$gotReady,ttsMs=$ttsTime,ackToReadyMs=$ackToReady,wakeToReadyMs=$wakeToReady,state=${orchestrator.state.value}",
+                            )
+                            orchestrator.cancelSession()
+                            withTimeout(5_000L) { orchestrator.state.first { it == VoiceState.IDLE_KWS } }
+                            delay(800L)
+                        }
+                    } finally {
+                        val timingLogs = M1DiagnosticsRepository.ringLog.snapshot()
+                            .filter {
+                                it.event in setOf(
+                                    "WAKE_ACK_TIMING",
+                                    "ASR_READY_TIMING",
+                                    "ASR_PRESTART_RESTART",
+                                    "ERROR",
+                                    "SESSION_ERROR",
+                                )
+                            }
+                            .joinToString(" | ") { "${it.event}(${it.errorCode ?: ""}:${it.detail})" }
+                        results.putString("${label}_ring_log", timingLogs)
+                        orchestrator.close()
+                        orchestrator.awaitClosed()
+                    }
+                }
+
+                runBatch("baseline_no_prestart", enablePrestart = false, rounds = 2)
+                delay(1_000L)
+                runBatch("v119_prestart", enablePrestart = true, rounds = 3)
+            }
+            results.putString("measure_wake_latency", "PASS")
+            finish(Activity.RESULT_OK, results)
+        } catch (error: Throwable) {
+            results.putString("measure_wake_latency", "FAIL:${error.javaClass.simpleName}:${error.message}")
+            finish(Activity.RESULT_CANCELED, results)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private fun probeRawWavAndStaticTrack(phrase: String): Triple<Long, Long, String> {
+        val initLatch = CountDownLatch(1)
+        var initOk = false
+        var rawTts: TextToSpeech? = null
+        val doneLatch = CountDownLatch(1)
+        val uttId = "measure-${UUID.randomUUID()}"
+        val outFile = File(targetContext.cacheDir, "$uttId.wav")
+        try {
+            val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+            mainHandler.post {
+                rawTts = TextToSpeech(targetContext) { status ->
+                    initOk = status == TextToSpeech.SUCCESS
+                    initLatch.countDown()
+                }
+            }
+            if (!initLatch.await(5, TimeUnit.SECONDS) || !initOk) return Triple(-1L, -1L, "tts-init-failed")
+            val engine = rawTts ?: return Triple(-1L, -1L, "tts-null")
+            engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) = Unit
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId == uttId) doneLatch.countDown()
+                }
+                @Deprecated("Deprecated")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId == uttId) doneLatch.countDown()
+                }
+            })
+            val res = engine.synthesizeToFile(phrase, Bundle(), outFile, uttId)
+            if (res != TextToSpeech.SUCCESS || !doneLatch.await(8, TimeUnit.SECONDS)) return Triple(-1L, -1L, "synth-failed")
+            if (!outFile.isFile || outFile.length() < 44L) return Triple(-1L, -1L, "wav-missing")
+            val bytes = outFile.readBytes()
+            val header = PcmAudioGain.parseWavHeader(bytes) ?: return Triple(-1L, -1L, "wav-parse-failed")
+            val rawMs = PcmAudioGain.pcmDurationMs(header)
+            val (trimmedPcm, trimmedHeader) = PcmAudioGain.trimPcm16Silence(bytes, header)
+            val trimmedMs = PcmAudioGain.pcmDurationMs(trimmedHeader)
+
+            // 用靜音緩衝區實測 MODE_STATIC 在 V2458A 上的 playbackHeadPosition 推進曲線。
+            val silentBuf = ByteArray(trimmedPcm.size)
+            val channelOut = if (trimmedHeader.channelCount == 1) {
+                android.media.AudioFormat.CHANNEL_OUT_MONO
+            } else {
+                android.media.AudioFormat.CHANNEL_OUT_STEREO
+            }
+            val bytesPerFrame = trimmedHeader.channelCount * 2
+            val totalFrames = silentBuf.size / bytesPerFrame
+            val track = android.media.AudioTrack.Builder()
+                .setAudioAttributes(
+                    android.media.AudioAttributes.Builder()
+                        .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                        .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build(),
+                )
+                .setAudioFormat(
+                    android.media.AudioFormat.Builder()
+                        .setSampleRate(trimmedHeader.sampleRateHz)
+                        .setChannelMask(channelOut)
+                        .setEncoding(android.media.AudioFormat.ENCODING_PCM_16BIT)
+                        .build(),
+                )
+                .setBufferSizeInBytes(silentBuf.size)
+                .setTransferMode(android.media.AudioTrack.MODE_STATIC)
+                .build()
+            val trace = StringBuilder("sr=${trimmedHeader.sampleRateHz},ch=${trimmedHeader.channelCount},totalFrames=$totalFrames,state=${track.state}")
+            try {
+                val written = track.write(silentBuf, 0, silentBuf.size)
+                trace.append(",written=$written")
+                val t0 = SystemClock.elapsedRealtime()
+                track.play()
+                for (step in 1..12) {
+                    Thread.sleep(100)
+                    val dt = SystemClock.elapsedRealtime() - t0
+                    val pos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    trace.append(" | ${dt}ms:pos=$pos,ps=${track.playState}")
+                    if (pos >= totalFrames) break
+                }
+            } finally {
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+            return Triple(rawMs, trimmedMs, trace.toString())
+        } finally {
+            runCatching { rawTts?.shutdown() }
+            runCatching { outFile.delete() }
         }
     }
 }

@@ -9,6 +9,7 @@ import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import com.va.voiceassistant.audio.AudioFrame
+import com.va.voiceassistant.diagnostics.M1DiagnosticsRepository
 import com.va.voiceassistant.orchestration.AndroidMonotonicClock
 import com.va.voiceassistant.orchestration.MonotonicClock
 import java.util.concurrent.CountDownLatch
@@ -52,6 +53,10 @@ class SystemSpeechRecognizerEngine(
     @Volatile private var episode: Episode? = null
     @Volatile private var playReadyCueForNextSession = true
     @Volatile private var waitForSpeechTimeoutOverrideMs: Long? = null
+    /** 近期實測系統辨識冷啟動耗時（startListening → onReadyForSpeech），用於自適應預啟動延遲。 */
+    private var lastObservedColdStartMs: Long? = null
+    /** 預啟動期間偵測到播報自錄的累計次數；達上限後停用預啟動，避免極快機型反覆重啟。 */
+    private var ackPollutedCount = 0
     private val closed = AtomicBoolean(false)
 
     /** 只在主執行緒存取；`SpeechRecognizer` 的建立與 destroy 都必須在主執行緒。 */
@@ -87,27 +92,147 @@ class SystemSpeechRecognizerEngine(
         }
     }
 
+    override fun recommendedPrestartDelayMs(): Long? = synchronized(lock) {
+        resolvePrestartDelayMs(lastObservedColdStartMs, ackPollutedCount)
+    }
+
+    override fun prestartListening(playReadyCue: Boolean, waitForSpeechTimeoutMs: Long?): Boolean {
+        if (closed.get()) return false
+        val startedMs = clock.elapsedRealtimeMs()
+        val current = synchronized(lock) {
+            if (episode != null) return false
+            Episode(
+                playReadyCue = playReadyCue,
+                waitForSpeechBudgetMs = waitForSpeechTimeoutMs?.takeIf { it > 0L } ?: waitForSpeechMs,
+                startedMs = startedMs,
+                prestarted = true,
+            ).also { episode = it }
+        }
+        if (!startOnMainThread(current)) {
+            synchronized(lock) { if (episode === current) episode = null }
+            return false
+        }
+        return true
+    }
+
+    override fun onAcknowledgementCompleted() {
+        val now = clock.elapsedRealtimeMs()
+        var discardReason: String? = null
+        var readyToCue: Triple<Episode, Long, Long>? = null
+        synchronized(lock) {
+            val ep = episode ?: return
+            if (!ep.prestarted) return
+            ep.ackCompletedMs = now
+            ep.ackCompleted = true
+            if (ep.pollutedByAck || ep.isDelivered) {
+                ep.pollutedByAck = true
+                episode = null
+                ackPollutedCount += 1
+                discardReason = if (ep.speechStartMs >= 0L) "speech-during-ack" else "ended-during-ack"
+            } else if (ep.readyMs >= 0L) {
+                val earlyReadyMs = (now - ep.readyMs).coerceAtLeast(0L)
+                if (isEarlyReadyPolluted(earlyReadyMs)) {
+                    // 播報結束前麥克風已過早開啟（超過安全重疊上限），即便系統 VAD 尚未回呼
+                    // onBeginningOfSpeech 仍可能已收進尾音，主動視為疑似自錄作廢重啟。
+                    ep.pollutedByAck = true
+                    episode = null
+                    ackPollutedCount += 1
+                    discardReason = "early-ready-${earlyReadyMs}ms"
+                } else {
+                    val coldStartMs = (ep.readyMs - ep.startedMs).coerceAtLeast(0L)
+                    // 播報剛結束時辨識已就緒：開口倒數自此刻起算並立即播提示音，Ring Log 記負值表提前毫秒。
+                    ep.readyMs = now
+                    readyToCue = Triple(ep, coldStartMs, -earlyReadyMs)
+                }
+            }
+        }
+        discardReason?.let { reason ->
+            runCatching { M1DiagnosticsRepository.recordAsrPrestartRestart(reason) }
+            stopAndDestroyRecognition()
+            return
+        }
+        readyToCue?.let { (ep, coldStartMs, sinceAckMs) ->
+            triggerReadyCueOnce(ep, coldStartMs, sinceAckMs)
+        }
+    }
+
+    private fun Episode.isReusableForListening(): Boolean {
+        if (!prestarted || pollutedByAck) return false
+        if (!isDelivered) return true
+        // 交棒窗口內（ackCompleted 後）若已收到使用者的有效逐字稿，保留讓 finish() 直接回傳；
+        // 若收到的是錯誤或空白結果則不沿用，改先銷毀舊 recognizer 再乾淨重啟。
+        return ackCompleted && pendingError == null && !text.isNullOrBlank()
+    }
+
     override fun beginSession() {
-        synchronized(lock) { episode = null }
+        val needDestroy = synchronized(lock) {
+            val existing = episode
+            if (existing == null || existing.isReusableForListening()) {
+                false
+            } else {
+                episode = null
+                true
+            }
+        }
+        if (needDestroy) {
+            stopAndDestroyRecognition()
+        }
     }
 
     /** 本引擎不收共用麥克風的音框；收音完全由系統服務負責。 */
     override fun accept(frame: AudioFrame): String? = null
 
     override fun finish(): AsrResult {
-        val startedMs = clock.elapsedRealtimeMs()
+        val finishEnteredMs = clock.elapsedRealtimeMs()
+        // 若交棒窗口內有非乾淨的殘留 episode（例如剛報錯或被汙染），先銷毀舊 recognizer 再開新一輪。
+        val needCleanupBeforeStart = synchronized(lock) {
+            val existing = episode
+            if (existing != null && !existing.isReusableForListening()) {
+                episode = null
+                true
+            } else {
+                false
+            }
+        }
+        if (needCleanupBeforeStart) {
+            stopAndDestroyRecognition()
+        }
+
+        var reusedPrestart = false
+        var readyToCue: Triple<Episode, Long, Long>? = null
         val current = synchronized(lock) {
-            Episode(
-                playReadyCue = playReadyCueForNextSession,
-                waitForSpeechBudgetMs = waitForSpeechTimeoutOverrideMs ?: waitForSpeechMs,
-            ).also { episode = it }
+            val existing = episode
+            if (existing != null && existing.isReusableForListening()) {
+                reusedPrestart = true
+                if (!existing.ackCompleted) {
+                    existing.ackCompleted = true
+                    existing.ackCompletedMs = finishEnteredMs
+                    if (existing.readyMs >= 0L) {
+                        val coldStartMs = (existing.readyMs - existing.startedMs).coerceAtLeast(0L)
+                        val earlyReadyMs = (finishEnteredMs - existing.readyMs).coerceAtLeast(0L)
+                        existing.readyMs = finishEnteredMs
+                        readyToCue = Triple(existing, coldStartMs, -earlyReadyMs)
+                    }
+                }
+                existing
+            } else {
+                Episode(
+                    playReadyCue = playReadyCueForNextSession,
+                    waitForSpeechBudgetMs = waitForSpeechTimeoutOverrideMs ?: waitForSpeechMs,
+                    startedMs = finishEnteredMs,
+                    prestarted = false,
+                ).also { episode = it }
+            }
+        }
+        readyToCue?.let { (ep, coldStartMs, sinceAckMs) ->
+            triggerReadyCueOnce(ep, coldStartMs, sinceAckMs)
         }
         try {
-            if (!startOnMainThread(current)) {
+            if (!reusedPrestart && !startOnMainThread(current)) {
                 throw IllegalStateException(current.pendingError ?: "system-asr-error:start-failed")
             }
-            val text = awaitWithWatchdog(current, startedMs)
-            val recognitionMs = clock.elapsedRealtimeMs() - startedMs
+            val text = awaitWithWatchdog(current, current.startedMs)
+            val recognitionMs = clock.elapsedRealtimeMs() - finishEnteredMs
             return AsrResult(
                 text = text.orEmpty(),
                 audioDurationMs = 0,
@@ -127,8 +252,13 @@ class SystemSpeechRecognizerEngine(
     override fun cancelActiveRequest() {
         val hadActive = synchronized(lock) {
             val active = episode
-            active?.deliverText(null)
-            active != null
+            if (active != null) {
+                active.deliverText(null)
+                episode = null
+                true
+            } else {
+                false
+            }
         }
         if (hadActive) {
             stopAndDestroyRecognition()
@@ -152,9 +282,9 @@ class SystemSpeechRecognizerEngine(
         val started = CountDownLatch(1)
         var startError: Throwable? = null
         mainHandler.post {
-            // 逾時／取消後才執行到這個 post 的情況（episode 已被清掉或換新）：
+            // 逾時／取消後才執行到這個 post 的情況（episode 已被清掉、換新或已交付取消）：
             // 不建立 recognizer，避免洩漏一個仍在收音、卻沒人負責收掉的服務綁定。
-            if (closed.get() || synchronized(lock) { episode !== current }) {
+            if (closed.get() || synchronized(lock) { episode !== current || current.isDelivered }) {
                 started.countDown()
                 return@post
             }
@@ -235,27 +365,54 @@ class SystemSpeechRecognizerEngine(
 
     private fun buildListener(current: Episode): RecognitionListener = object : RecognitionListener {
         override fun onResults(results: Bundle) {
-            episode?.takeIf { it === current }?.deliverText(
+            val target = synchronized(lock) {
+                episode?.takeIf { it === current }?.also { ep ->
+                    if (!ep.ackCompleted) ep.pollutedByAck = true
+                }
+            }
+            target?.deliverText(
                 results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull(),
             )
         }
 
         /** 忙線（8）、權限（9）、client（5）不可重試，交給 orchestrator 記 `ASR_RUNTIME_FAILED`。 */
         override fun onError(error: Int) {
-            episode?.takeIf { it === current }?.let {
+            val target = synchronized(lock) {
+                episode?.takeIf { it === current }?.also { ep ->
+                    if (!ep.ackCompleted) ep.pollutedByAck = true
+                }
+            }
+            target?.let {
                 if (error in SOFT_ERRORS) it.deliverText(null) else it.deliverError("system-asr-error:$error")
             }
         }
 
         override fun onBeginningOfSpeech() {
-            episode?.takeIf { it === current }?.let { it.speechStartMs = clock.elapsedRealtimeMs() }
-        }
-        override fun onReadyForSpeech(params: Bundle?) {
-            episode?.takeIf { it === current }?.let {
-                it.readyMs = clock.elapsedRealtimeMs()
-                if (it.playReadyCue && it.readyCuePlayed.compareAndSet(false, true)) {
-                    runCatching { onReadyForSpeech() }
+            val now = clock.elapsedRealtimeMs()
+            synchronized(lock) {
+                episode?.takeIf { it === current }?.let { ep ->
+                    ep.speechStartMs = now
+                    if (!ep.ackCompleted) ep.pollutedByAck = true
                 }
+            }
+        }
+
+        override fun onReadyForSpeech(params: Bundle?) {
+            val now = clock.elapsedRealtimeMs()
+            val readyToCue = synchronized(lock) {
+                val ep = episode?.takeIf { it === current } ?: return
+                val coldStartMs = (now - ep.startedMs).coerceAtLeast(0L)
+                lastObservedColdStartMs = coldStartMs
+                ep.readyMs = now
+                if (ep.ackCompleted && !ep.pollutedByAck) {
+                    val sinceAckMs = (now - ep.ackCompletedMs).coerceAtLeast(0L)
+                    Triple(ep, coldStartMs, sinceAckMs)
+                } else {
+                    null
+                }
+            }
+            readyToCue?.let { (ep, coldStartMs, sinceAckMs) ->
+                triggerReadyCueOnce(ep, coldStartMs, sinceAckMs)
             }
         }
         override fun onRmsChanged(rmsdB: Float) = Unit
@@ -265,6 +422,14 @@ class SystemSpeechRecognizerEngine(
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
 
+    private fun triggerReadyCueOnce(ep: Episode, coldStartMs: Long, sinceAckMs: Long) {
+        if (!ep.readyCuePlayed.compareAndSet(false, true)) return
+        runCatching { M1DiagnosticsRepository.recordAsrReadyTiming(coldStartMs, sinceAckMs, ep.prestarted) }
+        if (ep.playReadyCue) {
+            runCatching { onReadyForSpeech() }
+        }
+    }
+
     /**
      * 一次整句等待的結果信箱：主執行緒交付一次，worker 執行緒阻塞讀取。
      * ready／開口綁定本 Episode，舊 recognizer 的 callback 進不了新一輪的 timeout 計算。
@@ -272,18 +437,24 @@ class SystemSpeechRecognizerEngine(
     private class Episode(
         val playReadyCue: Boolean = true,
         val waitForSpeechBudgetMs: Long,
+        val startedMs: Long,
+        val prestarted: Boolean = false,
     ) {
         val latch = CountDownLatch(1)
 
         /** watchdog 預算錨點：ready 與開口的主執行緒時間戳（-1 表示尚未發生）。 */
         @Volatile var readyMs = -1L
         @Volatile var speechStartMs = -1L
+        @Volatile var ackCompleted = !prestarted
+        @Volatile var ackCompletedMs = if (prestarted) -1L else startedMs
+        @Volatile var pollutedByAck = false
         val readyCuePlayed = AtomicBoolean(false)
         @Volatile var text: String? = null
             private set
         @Volatile var pendingError: String? = null
             private set
         private val delivered = AtomicBoolean(false)
+        val isDelivered: Boolean get() = delivered.get()
 
         /** 逾時／軟失敗／結果共用同一信箱；先到者終局，後到忽略。 */
         fun deliverText(value: String?) {
@@ -311,6 +482,44 @@ class SystemSpeechRecognizerEngine(
 
         /** 主執行緒 destroy 的等待上限；逾時不無限等，仍會返回。 */
         private const val DESTROY_TIMEOUT_MS = 2_000L
+
+        /** 中等冷啟動速度（300–499 ms）之保守提前延遲。 */
+        internal const val MODERATE_PRESTART_DELAY_MS = 100L
+
+        /** 系統辨識低於此門檻已足夠快，不再提前啟動以徹底杜絕自錄。 */
+        internal const val FAST_COLD_START_THRESHOLD_MS = 300L
+
+        /** 系統辨識高於此門檻屬明顯冷啟動，釋放麥克風後立即啟動以最大化重疊節省。 */
+        internal const val SLOW_COLD_START_THRESHOLD_MS = 500L
+
+        /** 預啟動期間累計偵測到自錄達此次數後，本行程停用提前啟動。 */
+        internal const val MAX_ACK_POLLUTION_BEFORE_DISABLE = 2
+
+        /** 播報結束前麥克風最長允許的提前就緒時間（毫秒）；超過視為疑似自錄尾音，主動重啟。 */
+        internal const val MAX_SAFE_EARLY_READY_MS = 100L
+
+        internal fun isEarlyReadyPolluted(earlyReadyMs: Long): Boolean =
+            earlyReadyMs > MAX_SAFE_EARLY_READY_MS
+
+        /**
+         * 依實測系統辨識冷啟動耗時與自錄次數決定提前啟動延遲（`null` 表示不提前啟動）：
+         * - 曾多次於「我在」播報期間自錄：停用提前啟動。
+         * - 尚未量測（首次喚醒）：先安全量測一次真實冷啟動速度，避免系統辨識極快的裝置（如 < 100 ms）
+         *   在首次喚醒時提早搶佔 AudioFocus 切斷「我在」或造成自錄。
+         * - 冷啟動 < 300 ms（快機）：不提前，既無需重疊又徹底杜絕搶焦點與自錄。
+         * - 冷啟動 >= 500 ms（慢啟動裝置）：0 ms 立刻啟動，最大化重疊「我在」播報期間。
+         * - 其餘（300–499 ms）：延遲 100 ms。
+         */
+        internal fun resolvePrestartDelayMs(
+            lastColdStartMs: Long?,
+            ackPollutedCount: Int,
+        ): Long? = when {
+            ackPollutedCount >= MAX_ACK_POLLUTION_BEFORE_DISABLE -> null
+            lastColdStartMs == null -> null
+            lastColdStartMs < FAST_COLD_START_THRESHOLD_MS -> null
+            lastColdStartMs >= SLOW_COLD_START_THRESHOLD_MS -> 0L
+            else -> MODERATE_PRESTART_DELAY_MS
+        }
 
         /**
          * 計算 watchdog 單次 `latch.await(...)` 應等待的毫秒數（回傳 `<= 0` 表示已逾時）：

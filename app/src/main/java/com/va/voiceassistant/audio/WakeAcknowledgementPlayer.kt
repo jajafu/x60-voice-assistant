@@ -117,13 +117,13 @@ class WakeAcknowledgementPlayer(context: Context) : WakeAcknowledgement {
                 .build()
         }.getOrNull() ?: return null
 
-        if (track.state != AudioTrack.STATE_INITIALIZED) {
+        if (track.state == AudioTrack.STATE_UNINITIALIZED) {
             runCatching { track.release() }
             return null
         }
 
         val written = runCatching { track.write(pcm, 0, pcm.size) }.getOrDefault(-1)
-        if (written < pcm.size) {
+        if (written < pcm.size || track.state != AudioTrack.STATE_INITIALIZED) {
             runCatching { track.release() }
             return null
         }

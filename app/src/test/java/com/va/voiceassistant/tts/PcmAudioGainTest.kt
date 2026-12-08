@@ -69,6 +69,63 @@ class PcmAudioGainTest {
         assertEquals(2.0f, PcmAudioGain.softwareGain(2.0f, enhancerActive = false), 0.0001f)
     }
 
+    @Test
+    fun `trims leading and trailing silence from short phrase wav while keeping speech intact`() {
+        // 16 kHz 單聲道：開頭 100ms 靜音 + 中段 200ms 語音（振幅 6000）+ 尾端 400ms 靜音
+        val sampleRate = 16_000
+        val leading = ShortArray(sampleRate / 10) { 0 }
+        val speech = ShortArray(sampleRate / 5) { 6_000 }
+        val trailing = ShortArray(sampleRate * 2 / 5) { 20 }
+        val all = ShortArray(leading.size + speech.size + trailing.size)
+        leading.copyInto(all, 0)
+        speech.copyInto(all, leading.size)
+        trailing.copyInto(all, leading.size + speech.size)
+
+        val wav = buildWav(sampleRate = sampleRate, channels = 1, samples = all, includeListChunk = false)
+        val header = requireNotNull(PcmAudioGain.parseWavHeader(wav))
+        assertEquals(700L, PcmAudioGain.pcmDurationMs(header))
+
+        val (trimmedPcm, trimmedHeader) = PcmAudioGain.trimPcm16Silence(wav, header)
+        assertEquals(0, trimmedHeader.dataOffset)
+        assertEquals(trimmedPcm.size, trimmedHeader.dataSize)
+        // 保留 10ms 前緣 + 200ms 語音 + 25ms 後緣 = 235ms（原本 700ms，省下 465ms 無效靜音）
+        assertEquals(235L, PcmAudioGain.pcmDurationMs(trimmedHeader))
+        val trimmedSamples = toShorts(trimmedPcm)
+        // 中間語音電平應保持原樣未被破壞
+        assertEquals(6_000, trimmedSamples[trimmedSamples.size / 2].toInt())
+    }
+
+    @Test
+    fun `preserves all-silent wav without emptying audio`() {
+        val sampleRate = 16_000
+        val silent = ShortArray(sampleRate / 5) { 10 }
+        val wav = buildWav(sampleRate = sampleRate, channels = 1, samples = silent, includeListChunk = false)
+        val header = requireNotNull(PcmAudioGain.parseWavHeader(wav))
+
+        val (trimmedPcm, trimmedHeader) = PcmAudioGain.trimPcm16Silence(wav, header)
+        assertEquals(silent.size * 2, trimmedPcm.size)
+        assertEquals(200L, PcmAudioGain.pcmDurationMs(trimmedHeader))
+    }
+
+    @Test
+    fun `trims stereo silence without misaligning frames and skips fade when unclipped`() {
+        // 16 kHz 雙聲道：全段 100ms 皆為有效語音（左右交替值 5000 / -5000），不應裁切也不應誤淡化頭尾。
+        val sampleRate = 16_000
+        val frames = sampleRate / 10
+        val samples = ShortArray(frames * 2) { idx -> if (idx % 2 == 0) 5_000 else -5_000 }
+        val wav = buildWav(sampleRate = sampleRate, channels = 2, samples = samples, includeListChunk = false)
+        val header = requireNotNull(PcmAudioGain.parseWavHeader(wav))
+
+        val (trimmedPcm, trimmedHeader) = PcmAudioGain.trimPcm16Silence(wav, header)
+        assertEquals(samples.size * 2, trimmedPcm.size)
+        assertEquals(100L, PcmAudioGain.pcmDurationMs(trimmedHeader))
+        val out = toShorts(trimmedPcm)
+        assertEquals(5_000, out[0].toInt())
+        assertEquals(-5_000, out[1].toInt())
+        assertEquals(5_000, out[out.size - 2].toInt())
+        assertEquals(-5_000, out[out.size - 1].toInt())
+    }
+
     private fun toPcmBytes(samples: ShortArray): ByteArray {
         val buf = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
         samples.forEach { buf.putShort(it) }

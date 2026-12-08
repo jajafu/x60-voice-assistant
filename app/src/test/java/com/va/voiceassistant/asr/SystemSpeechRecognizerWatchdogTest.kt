@@ -143,4 +143,50 @@ class SystemSpeechRecognizerWatchdogTest {
         )
         assertEquals(19_500L, remaining)
     }
+
+    @Test
+    fun `prestart delay adapts to observed cold start speed and disables after repeated ack pollution`() {
+        // 首次喚醒尚未量測冷啟動：不盲目提早啟動，先量測一次真實冷啟動避免快機搶 AudioFocus 切斷「我在」。
+        assertEquals(
+            null,
+            SystemSpeechRecognizerEngine.resolvePrestartDelayMs(lastColdStartMs = null, ackPollutedCount = 0),
+        )
+        // 快機（< 300ms）：不提前啟動。
+        assertEquals(
+            null,
+            SystemSpeechRecognizerEngine.resolvePrestartDelayMs(lastColdStartMs = 180L, ackPollutedCount = 0),
+        )
+        // 中速（300..499ms）：保留 100ms 緩衝。
+        assertEquals(
+            SystemSpeechRecognizerEngine.MODERATE_PRESTART_DELAY_MS,
+            SystemSpeechRecognizerEngine.resolvePrestartDelayMs(lastColdStartMs = 380L, ackPollutedCount = 0),
+        )
+        // 慢冷啟動（>= 500ms）：0ms 釋放麥克風後立刻提前啟動，最大化與「我在」重疊。
+        assertEquals(
+            0L,
+            SystemSpeechRecognizerEngine.resolvePrestartDelayMs(lastColdStartMs = 950L, ackPollutedCount = 0),
+        )
+        // 若累計自錄達 2 次，即使曾測得慢啟動也停用預啟動。
+        assertEquals(
+            null,
+            SystemSpeechRecognizerEngine.resolvePrestartDelayMs(
+                lastColdStartMs = 950L,
+                ackPollutedCount = SystemSpeechRecognizerEngine.MAX_ACK_POLLUTION_BEFORE_DISABLE,
+            ),
+        )
+    }
+
+    @Test
+    fun `early ready exceeding safe overlap window is flagged as suspected ack pollution`() {
+        assertEquals(false, SystemSpeechRecognizerEngine.isEarlyReadyPolluted(0L))
+        assertEquals(
+            false,
+            SystemSpeechRecognizerEngine.isEarlyReadyPolluted(SystemSpeechRecognizerEngine.MAX_SAFE_EARLY_READY_MS),
+        )
+        assertEquals(
+            true,
+            SystemSpeechRecognizerEngine.isEarlyReadyPolluted(SystemSpeechRecognizerEngine.MAX_SAFE_EARLY_READY_MS + 1L),
+        )
+        assertEquals(true, SystemSpeechRecognizerEngine.isEarlyReadyPolluted(250L))
+    }
 }

@@ -62,10 +62,12 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.Closeable
 import java.time.ZonedDateTime
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** The only component allowed to switch conversational state. */
 class VoiceOrchestrator(
@@ -237,11 +239,17 @@ class VoiceOrchestrator(
             runCatching { musicExecutor?.hasActiveExternalMedia() == true }.getOrDefault(false)
         transition(VoiceState.WAKE_ACK, TransitionReason.WAKE_DETECTED)
         stateJob = launchState { emit ->
+            val wakeAckStartedMs = clock.elapsedRealtimeMs()
+            val ackDone = CompletableDeferred<Unit>()
+            val holdElapsedMs = AtomicLong(0L)
+            val prestartedAsr = AtomicBoolean(false)
+            var asrPrepJob: Job? = null
             try {
                 // 暫停鬧鐘／音樂與喚醒回應同時進行：pauseForVoice() 最久要等數秒確認，
                 // 順序執行會把「我在」整個擋住。仍要等兩者都完成才開始聆聽，維持 ASR 不受音樂干擾。
                 val holdJob = if (startingSession) {
                     launch {
+                        val holdStartedMs = clock.elapsedRealtimeMs()
                         withContext(NonCancellable) {
                             resumeAlarmAfterSession = try {
                                 alarmExecutor?.pauseForVoice() == true
@@ -258,28 +266,70 @@ class VoiceOrchestrator(
                                 false
                             }
                         }
+                        holdElapsedMs.set((clock.elapsedRealtimeMs() - holdStartedMs).coerceAtLeast(0L))
                     }
                 } else {
                     null
                 }
-                // 系統語音辨識接管麥克風時，在播報「我在」同時提早釋放共用 AudioRecord 並預建 SpeechRecognizer，
-                // 把麥克風釋放與辨識器建立的時間重疊到「我在」播放期間，縮短可開口等待時間。
-                val asrPrepJob = if (asr.takesOverMicrophone) {
+                // 系統語音辨識接管麥克風時，在播報「我在」同時提早釋放共用 AudioRecord；
+                // 短喚醒回覆（<= 4 字）於音樂／鬧鐘已暫停且達到引擎建議延遲後提早呼叫 prestartListening()，
+                // 把跨行程綁定與冷啟動時間重疊到播報期間；長自訂回覆或不啟用預啟動時退回 prepareSession()。
+                val allowPrestart = settings.wakeAcknowledgement.trim().length <= MAX_PRESTART_ACK_LENGTH
+                asrPrepJob = if (asr.takesOverMicrophone) {
                     launch(Dispatchers.IO) {
                         runCatching { if (audio.isRunning()) audio.stop() }
+                        if (!isActive) return@launch
+                        val prestartDelayMs = if (allowPrestart) asr.recommendedPrestartDelayMs() else null
+                        if (prestartDelayMs != null) {
+                            holdJob?.join()
+                            if (!isActive) return@launch
+                            if (prestartDelayMs > 0L) {
+                                withTimeoutOrNull(prestartDelayMs) { ackDone.await() }
+                            }
+                            if (!isActive) return@launch
+                            val started = runCatching {
+                                asr.prestartListening(playReadyCue = true, waitForSpeechTimeoutMs = null)
+                            }.getOrDefault(false)
+                            if (started) {
+                                if (!isActive) {
+                                    runCatching { asr.cancelActiveRequest() }
+                                    return@launch
+                                }
+                                prestartedAsr.set(true)
+                                return@launch
+                            }
+                        }
                         if (!isActive) return@launch
                         runCatching { asr.prepareSession() }
                     }
                 } else {
                     null
                 }
-                acknowledgementPlayer.playAndAwait(speechOutput, settings.wakeAcknowledgement)
+                val ttsStartedMs = clock.elapsedRealtimeMs()
+                val ttsElapsedMs = try {
+                    acknowledgementPlayer.playAndAwait(speechOutput, settings.wakeAcknowledgement)
+                    (clock.elapsedRealtimeMs() - ttsStartedMs).coerceAtLeast(0L)
+                } finally {
+                    ackDone.complete(Unit)
+                }
                 holdJob?.join()
                 asrPrepJob?.join()
+                if (prestartedAsr.get()) {
+                    runCatching { asr.onAcknowledgementCompleted() }
+                }
+                M1DiagnosticsRepository.recordWakeAckTiming(
+                    ttsMs = ttsElapsedMs,
+                    holdMs = holdElapsedMs.get(),
+                    totalMs = (clock.elapsedRealtimeMs() - wakeAckStartedMs).coerceAtLeast(0L),
+                    prestarted = prestartedAsr.get(),
+                )
                 emit(Command.AcknowledgementFinished)
             } catch (cancelled: CancellationException) {
+                if (prestartedAsr.get()) runCatching { asr.cancelActiveRequest() }
                 throw cancelled
             } catch (error: Exception) {
+                asrPrepJob?.cancel()
+                if (prestartedAsr.get()) runCatching { asr.cancelActiveRequest() }
                 emit(Command.SessionFailed(VoiceErrorCode.AUDIO_START_FAILED, error.javaClass.simpleName))
             }
         }
@@ -312,7 +362,8 @@ class VoiceOrchestrator(
             dispatch(Command.SessionFailed(code, it.javaClass.simpleName))
             return
         }
-        transition(VoiceState.LISTENING, TransitionReason.ACK_FINISHED)
+        val preservePrestarted = takeover && firstFrame == null && machine.state == VoiceState.WAKE_ACK
+        transition(VoiceState.LISTENING, TransitionReason.ACK_FINISHED, cancelAsr = !preservePrestarted)
         if (takeover) {
             stateJob = launchState { emit ->
                 // 系統引擎的 finish 會阻塞等整句；放到 IO 執行緒，避免佔滿排程執行緒。
@@ -1045,8 +1096,13 @@ class VoiceOrchestrator(
         M1DiagnosticsRepository.setStopped()
     }
 
-    private suspend fun transition(to: VoiceState, reason: TransitionReason, cancelWork: Boolean = true) {
-        if (cancelWork) cancelStateWork()
+    private suspend fun transition(
+        to: VoiceState,
+        reason: TransitionReason,
+        cancelWork: Boolean = true,
+        cancelAsr: Boolean = true,
+    ) {
+        if (cancelWork) cancelStateWork(cancelAsr = cancelAsr)
         machine.transition(to, reason)
         mutableState.value = to
         M1DiagnosticsRepository.setState(to, "$reason,session=$sessionId")
@@ -1104,7 +1160,7 @@ class VoiceOrchestrator(
         job?.join()
     }
 
-    private suspend fun cancelStateWork() {
+    private suspend fun cancelStateWork(cancelAsr: Boolean = true) {
         generation++
         val job = stateJob
         val wakeJob = answerWakeJob
@@ -1114,7 +1170,7 @@ class VoiceOrchestrator(
         wakeJob?.cancel()
         runCatching { llm?.cancel() }
         runCatching { speechOutput?.stop() }
-        runCatching { asr.cancelActiveRequest() }
+        if (cancelAsr) runCatching { asr.cancelActiveRequest() }
         job?.join() // Native decode is synchronous: cancellation alone does not finish it.
         wakeJob?.join()
     }
@@ -1195,5 +1251,7 @@ class VoiceOrchestrator(
     companion object {
         private const val COMMAND_CAPACITY = 32
         private const val FRAME_POLL_MS = 250L
+        /** 超過此字數的自訂長喚醒回覆不提早呼叫 startListening()，避免播報中段即開麥造成自錄。 */
+        private const val MAX_PRESTART_ACK_LENGTH = 4
     }
 }

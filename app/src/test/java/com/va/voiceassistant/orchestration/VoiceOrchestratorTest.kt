@@ -79,6 +79,167 @@ class VoiceOrchestratorTest {
     }
 
     @Test
+    fun `system recognizer prestarts during wake ack and preserves session across listening handoff`() = runBlocking {
+        val ackGate = CompletableDeferred<Unit>()
+        val engine = FakeTakeoverAsr("明天台北天氣", gated = true, prestartDelayMs = 0L)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(
+            scope,
+            chunks = flowOf(LlmChunk("多雲。")),
+            customAsr = engine,
+            ackGate = ackGate,
+        )
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.WAKE_ACK)
+
+            // 「我在」仍在播報時，共用麥克風已停且系統辨識已提早 prestartListening。
+            assertTrue("應於「我在」播報期間提早呼叫 prestartListening", engine.prestartedLatch.await(2, TimeUnit.SECONDS))
+            assertFalse("提早啟動系統辨識前共用麥克風必須已釋放", f.audio.running)
+            assertEquals(1, engine.prestartCalls)
+            assertEquals(0, engine.ackCompletedCalls)
+            val cancelsBeforeHandoff = engine.cancelRequests
+
+            // 「我在」播完後應解鎖通知引擎，且 WAKE_ACK -> LISTENING 交棒不可取消已預啟動的 session。
+            ackGate.complete(Unit)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            assertEquals(1, engine.ackCompletedCalls)
+            assertEquals("正常交棒 LISTENING 不應取消已預啟動的系統辨識", cancelsBeforeHandoff, engine.cancelRequests)
+
+            engine.release()
+            awaitRequests(f, 1)
+            assertEquals("明天台北天氣", f.provider.requests.single().messages.last().content)
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `cancel during wake acknowledgement cancels prestarted system recognizer`() = runBlocking {
+        val ackGate = CompletableDeferred<Unit>()
+        val engine = FakeTakeoverAsr("不應送出", gated = true, prestartDelayMs = 0L)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(scope, customAsr = engine, ackGate = ackGate)
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.WAKE_ACK)
+            assertTrue(engine.prestartedLatch.await(2, TimeUnit.SECONDS))
+
+            // 播報「我在」途中取消：必須立刻清掉預啟動的系統辨識並恢復待命。
+            val cancelsBeforeCancel = engine.cancelRequests
+            f.voice.cancelSession()
+            awaitState(f, VoiceState.IDLE_KWS)
+            assertTrue(f.audio.running)
+            assertTrue("WAKE_ACK 取消應呼叫 cancelActiveRequest 釋放預啟動辨識器", engine.cancelRequests > cancelsBeforeCancel)
+            assertTrue(f.provider.requests.isEmpty())
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `wake prestart waits for music pause before starting system recognizer`() = runBlocking {
+        val ackGate = CompletableDeferred<Unit>()
+        val pauseGate = CompletableDeferred<Unit>()
+        val music = FakeMusic(pauseResult = true, activeExternalMedia = true).apply {
+            this.pauseGate = pauseGate
+        }
+        val engine = FakeTakeoverAsr("下一首", gated = true, prestartDelayMs = 0L)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(scope, music = music, customAsr = engine, ackGate = ackGate)
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.WAKE_ACK)
+
+            // 音樂尚未完成暫停前，不可提早啟動系統辨識（避免把音樂錄進 ASR）。
+            assertFalse(
+                "音樂暫停尚未完成不應提早啟動系統辨識",
+                engine.prestartedLatch.await(150, TimeUnit.MILLISECONDS),
+            )
+            assertEquals(0, engine.prestartCalls)
+
+            // 音樂一暫停完成，即使「我在」仍在播報也應立刻預啟動系統辨識。
+            pauseGate.complete(Unit)
+            assertTrue(engine.prestartedLatch.await(2, TimeUnit.SECONDS))
+            assertEquals(1, engine.prestartCalls)
+            val cancelsBeforeHandoff = engine.cancelRequests
+
+            ackGate.complete(Unit)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            assertEquals(cancelsBeforeHandoff, engine.cancelRequests)
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `long custom wake acknowledgement skips prestart and falls back to prepareSession`() = runBlocking {
+        val ackGate = CompletableDeferred<Unit>()
+        val engine = FakeTakeoverAsr("今天新聞", gated = true, prestartDelayMs = 0L)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(
+            scope,
+            customAsr = engine,
+            ackGate = ackGate,
+            wakeAcknowledgement = "你好請問需要什麼幫忙",
+        )
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.WAKE_ACK)
+            assertFalse("自訂長喚醒回覆不應提早啟動系統辨識", engine.prestartedLatch.await(150, TimeUnit.MILLISECONDS))
+            ackGate.complete(Unit)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            assertEquals(0, engine.prestartCalls)
+            assertTrue("長回覆略過預啟動時仍應走 prepareSession", engine.prepareCalls >= 1)
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `short acknowledgement wakes prestart immediately without waiting for full delay`() = runBlocking {
+        // 即使引擎建議延遲 5000ms，若「我在」立刻播完也必須馬上醒來進 LISTENING，絕不傻等 5 秒。
+        val engine = FakeTakeoverAsr("現在幾點", gated = true, prestartDelayMs = 5_000L)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(scope, customAsr = engine)
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            val startedMs = System.nanoTime() / 1_000_000L
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            val elapsedMs = System.nanoTime() / 1_000_000L - startedMs
+            assertTrue("播報結束應立刻喚醒預啟動而非苦等 5 秒，實際耗時 ${elapsedMs}ms", elapsedMs < 1_500L)
+            assertEquals(1, engine.prestartCalls)
+            assertEquals(1, engine.ackCompletedCalls)
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
+    fun `prestart failure gracefully falls back to prepareSession and completes listening`() = runBlocking {
+        val engine = FakeTakeoverAsr("明天氣溫", gated = true, prestartDelayMs = 0L, failPrestart = true)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val f = Fixture(scope, customAsr = engine)
+        try {
+            f.voice.start()
+            awaitState(f, VoiceState.IDLE_KWS)
+            f.audio.feed(9, 0)
+            awaitState(f, VoiceState.LISTENING)
+            awaitBlocked(engine)
+            assertEquals(1, engine.prestartCalls)
+            assertTrue("prestartListening 失敗時應退回 prepareSession", engine.prepareCalls >= 1)
+            assertEquals(0, engine.ackCompletedCalls)
+            engine.release()
+            awaitRequests(f, 1)
+            assertEquals("明天氣溫", f.provider.requests.single().messages.last().content)
+        } finally { disposeBlocking(f, scope) }
+    }
+
+    @Test
     fun `wake skips music pause broadcast when no external media is active`() = runTest {
         val music = FakeMusic(pauseResult = true, activeExternalMedia = false)
         val f = Fixture(backgroundScope, music = music)
@@ -969,6 +1130,8 @@ class VoiceOrchestratorTest {
         bargeInEnabled: Boolean = true,
         toolExecutor: LlmToolExecutor? = null,
         nowProvider: () -> ZonedDateTime = ZonedDateTime::now,
+        ackGate: CompletableDeferred<Unit>? = null,
+        wakeAcknowledgement: String = AssistantSettings.DEFAULT_WAKE_ACKNOWLEDGEMENT,
     ) {
         val audio = FakeAudio()
         val output = FakeOutput()
@@ -994,12 +1157,14 @@ class VoiceOrchestratorTest {
             acknowledgementPlayer = object : WakeAcknowledgement {
                 override suspend fun playAndAwait(speechOutput: SpeechOutputEngine?, response: String) {
                     acknowledgements += response
+                    ackGate?.await()
                 }
                 override fun release() = Unit
             },
             endpointDetector = SpeechEndpointDetector(SpeechEndpointConfig()),
             convertText = { it },
             settings = AssistantSettings(
+                wakeAcknowledgement = wakeAcknowledgement,
                 baseUrl = "https://example.invalid",
                 model = "test",
                 followUpSeconds = followUpSeconds,
@@ -1072,8 +1237,15 @@ class VoiceOrchestratorTest {
         texts: List<String>,
         private val gated: Boolean = false,
         private val error: Throwable? = null,
+        private val prestartDelayMs: Long? = null,
+        private val failPrestart: Boolean = false,
     ) : SpeechRecognizerEngine {
-        constructor(text: String, gated: Boolean = false) : this(listOf(text), gated)
+        constructor(
+            text: String,
+            gated: Boolean = false,
+            prestartDelayMs: Long? = null,
+            failPrestart: Boolean = false,
+        ) : this(listOf(text), gated, prestartDelayMs = prestartDelayMs, failPrestart = failPrestart)
 
         override val modelId = "system/fake"
         override val takesOverMicrophone: Boolean get() = true
@@ -1084,11 +1256,17 @@ class VoiceOrchestratorTest {
         /** finish() 真的返回時（IO 執行緒已出 blocker），讓測試等它完成再 runCurrent。 */
         var finished = CountDownLatch(1)
             private set
+        var prestartedLatch = CountDownLatch(1)
+            private set
         @Volatile var cancelRequests = 0
             private set
         @Volatile var cancelCalls = 0
             private set
         @Volatile var prepareCalls = 0
+            private set
+        @Volatile var prestartCalls = 0
+            private set
+        @Volatile var ackCompletedCalls = 0
             private set
         @Volatile private var nextPlayReadyCue = true
         @Volatile private var nextWaitForSpeechTimeoutMs: Long? = null
@@ -1097,6 +1275,19 @@ class VoiceOrchestratorTest {
 
         override fun prepareSession() {
             prepareCalls += 1
+        }
+        override fun recommendedPrestartDelayMs(): Long? = prestartDelayMs
+        override fun prestartListening(playReadyCue: Boolean, waitForSpeechTimeoutMs: Long?): Boolean {
+            if (prestartDelayMs == null) return false
+            prestartCalls += 1
+            if (failPrestart) return false
+            nextPlayReadyCue = playReadyCue
+            nextWaitForSpeechTimeoutMs = waitForSpeechTimeoutMs
+            prestartedLatch.countDown()
+            return true
+        }
+        override fun onAcknowledgementCompleted() {
+            ackCompletedCalls += 1
         }
         override fun setPlayReadyCue(enabled: Boolean) {
             nextPlayReadyCue = enabled
@@ -1185,6 +1376,7 @@ class VoiceOrchestratorTest {
         @Volatile var resumeCalls = 0
         /** 在恢復音樂的當下取樣，用來檢查 TTS 是否已經先被停止。 */
         @Volatile var onResume: () -> Unit = {}
+        @Volatile var pauseGate: CompletableDeferred<Unit>? = null
         override fun hasActiveExternalMedia(): Boolean = activeExternalMedia
         override suspend fun execute(command: MusicCommand): MusicActionResult {
             commands += command
@@ -1193,6 +1385,7 @@ class VoiceOrchestratorTest {
         }
         override suspend fun pauseForVoice(): Boolean {
             pauseCalls++
+            pauseGate?.await()
             return pauseResult
         }
         override suspend fun resumeAfterVoice(): Boolean {

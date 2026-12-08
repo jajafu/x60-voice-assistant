@@ -17,6 +17,7 @@ import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -188,7 +189,8 @@ class AndroidTtsEngine(
                 synthesizeAndParseWav(engine, trimmed, checkCancelled = false)
             }.getOrNull() ?: return
             if (tts === engine && status.available && synthesized.first.size <= MAX_CACHED_WAV_BYTES) {
-                prewarmedPhrase.set(CachedPhrase(key, synthesized.second, synthesized.first))
+                val (trimmedPcm, trimmedHeader) = PcmAudioGain.trimPcm16Silence(synthesized.first, synthesized.second)
+                prewarmedPhrase.set(CachedPhrase(key, trimmedHeader, trimmedPcm))
             }
         }
     }
@@ -239,10 +241,13 @@ class AndroidTtsEngine(
             } else {
                 val created = synthesizeAndParseWav(engine, text, checkCancelled = true) ?: return false
                 if (tts === engine && trimmed.length <= MAX_CACHED_PHRASE_LENGTH && created.first.size <= MAX_CACHED_WAV_BYTES) {
-                    val entry = CachedPhrase(key, created.second, created.first.copyOf())
+                    val (trimmedPcm, trimmedHeader) = PcmAudioGain.trimPcm16Silence(created.first, created.second)
+                    val entry = CachedPhrase(key, trimmedHeader, trimmedPcm.copyOf())
                     synchronized(cacheLock) { shortPhraseCache[key] = entry }
+                    trimmedPcm to trimmedHeader
+                } else {
+                    created
                 }
-                created
             }
         }
         return playPcmWithGain(synthesized.first, synthesized.second, volume)
@@ -326,6 +331,7 @@ class AndroidTtsEngine(
 
     /**
      * 以自有 `AudioTrack` 播放 PCM；尚未開播前初始化失敗回傳 `false` 以允許上層無縫回退 `speakDirect()`。
+     * 極短語句（如喚醒回覆「我在」）優先走 `MODE_STATIC` 精準播完即返，避免 `MODE_STREAM` 的排空延遲。
      */
     private suspend fun playPcmWithGain(
         wavBytes: ByteArray,
@@ -338,6 +344,13 @@ class AndroidTtsEngine(
         } else {
             AudioFormat.CHANNEL_OUT_STEREO
         }
+        val bytesPerFrame = header.channelCount * 2
+        val pcmDurationMs = PcmAudioGain.pcmDurationMs(header)
+        if (pcmDurationMs in 1L..SHORT_STATIC_MAX_MS && header.dataSize <= MAX_STATIC_TRACK_BYTES) {
+            val staticPlayed = playShortPcmStatic(wavBytes, header, channelOut, bytesPerFrame, volume)
+            if (staticPlayed != null) return@withContext staticPlayed
+        }
+
         val minBuffer = AudioTrack.getMinBufferSize(
             header.sampleRateHz,
             channelOut,
@@ -345,7 +358,6 @@ class AndroidTtsEngine(
         )
         if (minBuffer <= 0) return@withContext false
 
-        val bytesPerFrame = header.channelCount * 2
         val bufferSize = maxOf(minBuffer * 2, WRITE_CHUNK_BYTES)
         val track = runCatching {
             AudioTrack.Builder()
@@ -371,11 +383,15 @@ class AndroidTtsEngine(
         var enhancerActive = false
         val targetGainMb = PcmAudioGain.loudnessEnhancerGainMb(volume)
         if (targetGainMb > 0) {
+            var createdEnhancer: LoudnessEnhancer? = null
             enhancer = runCatching {
-                LoudnessEnhancer(track.audioSessionId).apply {
+                LoudnessEnhancer(track.audioSessionId).also { createdEnhancer = it }.apply {
                     setTargetGain(targetGainMb)
                     enabled = true
                 }
+            }.onFailure {
+                runCatching { createdEnhancer?.enabled = false }
+                runCatching { createdEnhancer?.release() }
             }.getOrNull()
             enhancerActive = enhancer?.enabled == true
         }
@@ -388,6 +404,7 @@ class AndroidTtsEngine(
             gain = softwareGain,
         )
 
+        val playStartedNanos = System.nanoTime()
         val started = synchronized(trackLock) {
             if (playbackCancelled.get() || !isActive) {
                 false
@@ -419,7 +436,6 @@ class AndroidTtsEngine(
             }
             // 補短尾靜音避免部分裝置 HAL 截尾；極短喚醒回覆（<= 1 秒）只需 20ms，減少交棒等待。
             if (!playbackCancelled.get() && isActive && totalWrittenBytes > 0L) {
-                val pcmDurationMs = (header.dataSize.toLong() * 1_000L) / (header.sampleRateHz.toLong() * bytesPerFrame)
                 val tailSilenceMs = if (pcmDurationMs <= SHORT_UTTERANCE_THRESHOLD_MS) {
                     SHORT_TAIL_SILENCE_MS
                 } else {
@@ -432,21 +448,26 @@ class AndroidTtsEngine(
                     if (written > 0) totalWrittenBytes += written
                 }
             }
-            // MODE_STREAM 的 AudioTrack.stop() 是非阻塞的：必須等播放頭排空已寫入的 frames 後才能 release()，
-            // 否則像「我在」這種小於緩衝區的短句會還沒播出就被 release() 斬斷。
+            // MODE_STREAM 的 AudioTrack.stop() 是非阻塞的：等播放頭排空已寫入的 frames 後才 release()，
+            // 並以 AudioTrackDrainPolicy 避免部分 HAL 尾端少報幾幀時卡滿逾時。
             if (!playbackCancelled.get() && isActive && totalWrittenBytes > 0L) {
                 runCatching { track.stop() }
                 val totalFrames = totalWrittenBytes / bytesPerFrame
+                val totalDurationMs = (totalFrames * 1_000L) / header.sampleRateHz.toLong()
+                val elapsedWriteMs = (System.nanoTime() - playStartedNanos) / 1_000_000L
+                val expectedRemainingMs = (totalDurationMs - elapsedWriteMs).coerceAtLeast(0L)
                 val bufferDurationMs = (bufferSize.toLong() * 1_000L) / (header.sampleRateHz.toLong() * bytesPerFrame)
-                val maxDrainMs = (bufferDurationMs + DRAIN_EXTRA_TIMEOUT_MS).coerceAtLeast(MIN_DRAIN_TIMEOUT_MS)
-                val deadlineNanos = System.nanoTime() + maxDrainMs * 1_000_000L
-                while (isActive && !playbackCancelled.get() && System.nanoTime() < deadlineNanos) {
-                    val playedFrames = synchronized(trackLock) {
-                        if (activeTrack !== track) totalFrames else track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-                    }
-                    if (playedFrames >= totalFrames) break
-                    delay(DRAIN_POLL_INTERVAL_MS)
+                val maxDrainMs = if (pcmDurationMs <= SHORT_UTTERANCE_THRESHOLD_MS) {
+                    (expectedRemainingMs + SHORT_DRAIN_SLACK_MS).coerceAtLeast(MIN_SHORT_DRAIN_TIMEOUT_MS)
+                } else {
+                    (bufferDurationMs + DRAIN_EXTRA_TIMEOUT_MS).coerceAtLeast(MIN_DRAIN_TIMEOUT_MS)
                 }
+                awaitTrackDrain(
+                    track = track,
+                    totalFrames = totalFrames,
+                    sampleRateHz = header.sampleRateHz,
+                    maxDrainMs = maxDrainMs,
+                )
             }
             true
         } finally {
@@ -463,6 +484,166 @@ class AndroidTtsEngine(
                 runCatching { enhancer?.release() }
                 runCatching { track.release() }
             }
+        }
+    }
+
+    /**
+     * 以 `MODE_STATIC` 一次寫入並播放極短語句（如「我在」），避免 `MODE_STREAM` 緩衝區大於語句長度時
+     * 觸發 HAL 尾端排空延遲。建立或寫入失敗回傳 `null` 退回 `MODE_STREAM`。
+     */
+    private suspend fun playShortPcmStatic(
+        wavBytes: ByteArray,
+        header: WavPcmHeader,
+        channelOut: Int,
+        bytesPerFrame: Int,
+        volume: Float,
+    ): Boolean? {
+        val tailBytes = ((header.sampleRateHz * SHORT_TAIL_SILENCE_MS / 1_000L) * bytesPerFrame).toInt().coerceAtLeast(0)
+        val totalBytes = header.dataSize + tailBytes
+        if (totalBytes <= 0) return null
+
+        val track = runCatching {
+            AudioTrack.Builder()
+                .setAudioAttributes(speechAudioAttributes)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(header.sampleRateHz)
+                        .setChannelMask(channelOut)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build(),
+                )
+                .setBufferSizeInBytes(totalBytes)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+        }.getOrNull() ?: return null
+
+        if (track.state == AudioTrack.STATE_UNINITIALIZED) {
+            runCatching { track.release() }
+            return null
+        }
+
+        var enhancer: LoudnessEnhancer? = null
+        var enhancerActive = false
+        val targetGainMb = PcmAudioGain.loudnessEnhancerGainMb(volume)
+        if (targetGainMb > 0) {
+            var createdEnhancer: LoudnessEnhancer? = null
+            enhancer = runCatching {
+                LoudnessEnhancer(track.audioSessionId).also { createdEnhancer = it }.apply {
+                    setTargetGain(targetGainMb)
+                    enabled = true
+                }
+            }.onFailure {
+                runCatching { createdEnhancer?.enabled = false }
+                runCatching { createdEnhancer?.release() }
+            }.getOrNull()
+            enhancerActive = enhancer?.enabled == true
+        }
+
+        val buffer = ByteArray(totalBytes)
+        System.arraycopy(wavBytes, header.dataOffset, buffer, 0, header.dataSize)
+        val softwareGain = PcmAudioGain.softwareGain(volume, enhancerActive)
+        PcmAudioGain.applyPcm16GainInPlace(
+            pcmBytes = buffer,
+            offset = 0,
+            length = header.dataSize,
+            gain = softwareGain,
+        )
+
+        val written = runCatching { track.write(buffer, 0, buffer.size) }.getOrDefault(-1)
+        if (written < buffer.size || track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { enhancer?.enabled = false }
+            runCatching { enhancer?.release() }
+            runCatching { track.release() }
+            return null
+        }
+
+        val coroutineActive = currentCoroutineContext().isActive
+        val started = synchronized(trackLock) {
+            if (playbackCancelled.get() || !coroutineActive) {
+                false
+            } else {
+                activeTrack = track
+                runCatching { track.play(); true }.getOrDefault(false)
+            }
+        }
+        if (!started) {
+            synchronized(trackLock) {
+                if (activeTrack === track) activeTrack = null
+                runCatching { enhancer?.enabled = false }
+                runCatching { enhancer?.release() }
+                runCatching { track.release() }
+            }
+            return if (playbackCancelled.get() || !coroutineActive) true else null
+        }
+
+        try {
+            val totalFrames = (buffer.size / bytesPerFrame).toLong()
+            val expectedDurationMs = (totalFrames * 1_000L) / header.sampleRateHz.toLong()
+            val maxDrainMs = (expectedDurationMs + STATIC_DRAIN_SLACK_MS).coerceAtLeast(MIN_SHORT_DRAIN_TIMEOUT_MS)
+            awaitTrackDrain(
+                track = track,
+                totalFrames = totalFrames,
+                sampleRateHz = header.sampleRateHz,
+                maxDrainMs = maxDrainMs,
+                stopWhenNotPlaying = true,
+            )
+            return true
+        } finally {
+            synchronized(trackLock) {
+                if (activeTrack === track) activeTrack = null
+                runCatching {
+                    if (playbackCancelled.get()) {
+                        track.pause()
+                        track.flush()
+                    }
+                    track.stop()
+                }
+                runCatching { enhancer?.enabled = false }
+                runCatching { enhancer?.release() }
+                runCatching { track.release() }
+            }
+        }
+    }
+
+    private suspend fun awaitTrackDrain(
+        track: AudioTrack,
+        totalFrames: Long,
+        sampleRateHz: Int,
+        maxDrainMs: Long,
+        stopWhenNotPlaying: Boolean = false,
+    ) {
+        val startNanos = System.nanoTime()
+        var lastFrames = -1L
+        var lastAdvanceNanos = startNanos
+        while (currentCoroutineContext().isActive && !playbackCancelled.get()) {
+            val nowNanos = System.nanoTime()
+            val (playedFrames, stoppedEarly) = synchronized(trackLock) {
+                if (activeTrack !== track) {
+                    totalFrames to true
+                } else {
+                    val pos = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                    val notPlaying = stopWhenNotPlaying && track.playState == AudioTrack.PLAYSTATE_STOPPED
+                    pos to notPlaying
+                }
+            }
+            if (stoppedEarly) break
+            if (playedFrames != lastFrames) {
+                lastFrames = playedFrames
+                lastAdvanceNanos = nowNanos
+            }
+            val elapsedMs = (nowNanos - startNanos) / 1_000_000L
+            val stalledMs = (nowNanos - lastAdvanceNanos) / 1_000_000L
+            val decision = AudioTrackDrainPolicy.evaluate(
+                playedFrames = playedFrames,
+                totalFrames = totalFrames,
+                sampleRateHz = sampleRateHz,
+                elapsedMs = elapsedMs,
+                stalledMs = stalledMs,
+                maxDrainMs = maxDrainMs,
+                stallGraceMs = DRAIN_STALL_GRACE_MS,
+            )
+            if (decision != AudioTrackDrainPolicy.Decision.CONTINUE) break
+            delay(DRAIN_POLL_INTERVAL_MS)
         }
     }
 
@@ -609,9 +790,15 @@ class AndroidTtsEngine(
         const val CACHE_DIR_NAME = "tts_tmp"
         const val WRITE_CHUNK_BYTES = 4_096
         const val SHORT_UTTERANCE_THRESHOLD_MS = 1_000L
+        const val SHORT_STATIC_MAX_MS = 1_500L
+        const val MAX_STATIC_TRACK_BYTES = 256 * 1024
         const val SHORT_TAIL_SILENCE_MS = 20L
         const val TAIL_SILENCE_MS = 50L
         const val DRAIN_POLL_INTERVAL_MS = 10L
+        const val DRAIN_STALL_GRACE_MS = AudioTrackDrainPolicy.DEFAULT_STALL_GRACE_MS
+        const val STATIC_DRAIN_SLACK_MS = 400L
+        const val SHORT_DRAIN_SLACK_MS = 350L
+        const val MIN_SHORT_DRAIN_TIMEOUT_MS = 350L
         const val DRAIN_EXTRA_TIMEOUT_MS = 500L
         const val MIN_DRAIN_TIMEOUT_MS = 800L
         const val SYNTHESIS_TIMEOUT_MS = 10_000L
